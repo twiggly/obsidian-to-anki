@@ -1,6 +1,9 @@
+import errno
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from obsidian_to_anki.body_cleanup import clean_body
 from obsidian_to_anki.exporting import run_export
@@ -8,6 +11,203 @@ from obsidian_to_anki.models import ExportError, ExportOptions
 from obsidian_to_anki.note_parser import extract_frontmatter_tags, extract_tags
 from obsidian_to_anki.scan_filters import iter_markdown_note_paths
 from obsidian_to_anki.scanner_engine import scan_cards, scan_vault_tags
+
+
+class ScanReadSafetyTests(unittest.TestCase):
+    def scan(self, entrypoint, vault_path, include_folders=()):
+        if entrypoint == "cards":
+            return scan_cards(ExportOptions(vault_path=vault_path, include_folders=include_folders))
+        return scan_vault_tags(vault_path, include_folders)
+
+    def test_unreadable_vault_raises_instead_of_returning_empty_results(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            for entrypoint in ("cards", "tags"):
+                for code in (errno.EACCES, errno.EPERM, errno.EIO):
+                    with self.subTest(entrypoint=entrypoint, errno=code):
+                        error = OSError(code, os.strerror(code), str(vault))
+                        with (
+                            mock.patch(
+                                "obsidian_to_anki.scan_filters.os.scandir", side_effect=error
+                            ),
+                            self.assertRaises(ExportError) as raised,
+                        ):
+                            self.scan(entrypoint, vault)
+                        self.assertIn(f"Cannot read vault folder '{vault}'", str(raised.exception))
+                        self.assertIn(os.strerror(code), str(raised.exception))
+                        self.assertIs(raised.exception.__cause__, error)
+                        if isinstance(error, PermissionError):
+                            self.assertIn("Check access permissions", str(raised.exception))
+
+    def test_directory_failure_after_a_read_does_not_return_partial_results(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            included = vault / "Included"
+            blocked = included / "Blocked"
+            blocked.mkdir(parents=True)
+            (included / "First.md").write_text("Body\n#definition", encoding="utf-8")
+            real_scandir = os.scandir
+            error = PermissionError(errno.EACCES, "Permission denied", str(blocked))
+
+            def scandir(path):
+                if Path(path) == blocked:
+                    raise error
+                return real_scandir(path)
+
+            for entrypoint in ("cards", "tags"):
+                with self.subTest(entrypoint=entrypoint):
+                    with (
+                        mock.patch("obsidian_to_anki.scan_filters.os.scandir", side_effect=scandir),
+                        mock.patch(
+                            "obsidian_to_anki.scanner_engine.extract_tags", wraps=extract_tags
+                        ) as parse_tags,
+                        self.assertRaises(ExportError) as raised,
+                    ):
+                        self.scan(entrypoint, vault, ("Included",))
+                    parse_tags.assert_called_once()
+                    self.assertIn(str(blocked), str(raised.exception))
+                    self.assertIs(raised.exception.__cause__, error)
+
+    def test_note_read_errors_include_path_reason_and_cause(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            note = vault / "Broken.md"
+            note.touch()
+            for entrypoint in ("cards", "tags"):
+                for code in (errno.EACCES, errno.ENOENT, errno.EIO):
+                    with self.subTest(entrypoint=entrypoint, errno=code):
+                        error = OSError(code, os.strerror(code), str(note))
+                        with (
+                            mock.patch.object(Path, "read_text", side_effect=error),
+                            self.assertRaises(ExportError) as raised,
+                        ):
+                            self.scan(entrypoint, vault)
+                        self.assertIn(f"Cannot read note '{note}'", str(raised.exception))
+                        self.assertIn(os.strerror(code), str(raised.exception))
+                        self.assertIs(raised.exception.__cause__, error)
+                        if isinstance(error, PermissionError):
+                            self.assertIn("Check access permissions", str(raised.exception))
+
+    def test_invalid_utf8_stops_both_scans_even_after_valid_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "A.md").write_text("Body\n#definition", encoding="utf-8")
+            invalid = vault / "Z.md"
+            invalid.write_bytes(b"\xff\xfeInvalid text")
+            for entrypoint in ("cards", "tags"):
+                with self.subTest(entrypoint=entrypoint):
+                    with self.assertRaises(ExportError) as raised:
+                        self.scan(entrypoint, vault)
+                    self.assertIn(str(invalid), str(raised.exception))
+                    self.assertIn("UTF-8", str(raised.exception))
+                    self.assertIsInstance(raised.exception.__cause__, UnicodeDecodeError)
+
+    def test_unexpected_read_errors_are_not_relabelled_as_validation_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "Note.md").touch()
+            for entrypoint in ("cards", "tags"):
+                with self.subTest(entrypoint=entrypoint):
+                    with (
+                        mock.patch.object(Path, "read_text", side_effect=RuntimeError("bug")),
+                        self.assertRaisesRegex(RuntimeError, "bug"),
+                    ):
+                        self.scan(entrypoint, vault)
+
+    def test_nested_scope_prunes_excluded_and_hidden_entries_before_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            for folder in (
+                "Study/Topic/Sub",
+                "Study/Topic2",
+                "Other",
+                ".trash",
+                "Study/Topic/.hidden",
+            ):
+                (vault / folder).mkdir(parents=True)
+                (vault / folder / "Ignored.md").write_bytes(b"\xff")
+            expected = [vault / "Study/Topic/A.MD", vault / "Study/Topic/Sub/B.md"]
+            (vault / "Study/Topic/Sub/Ignored.md").unlink()
+            for path in expected:
+                path.write_text("---\ntags: definition, study\n---\nBody", encoding="utf-8-sig")
+            for name in (
+                "Root.md",
+                "Study/Ancestor.md",
+                "Study/Topic/.Hidden.md",
+                "Study/Topic/Ignore.txt",
+            ):
+                (vault / name).write_bytes(b"\xff")
+            allowed_directories = {
+                vault,
+                vault / "Study",
+                vault / "Study/Topic",
+                vault / "Study/Topic/Sub",
+            }
+            real_scandir = os.scandir
+            real_read_text = Path.read_text
+
+            def scandir(path):
+                if Path(path) not in allowed_directories:
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return real_scandir(path)
+
+            def read_text(path, *args, **kwargs):
+                self.assertIn(path, expected)
+                return real_read_text(path, *args, **kwargs)
+
+            for entrypoint in ("cards", "tags"):
+                with self.subTest(entrypoint=entrypoint):
+                    with (
+                        mock.patch("obsidian_to_anki.scan_filters.os.scandir", side_effect=scandir),
+                        mock.patch.object(
+                            Path, "read_text", autospec=True, side_effect=read_text
+                        ) as reads,
+                    ):
+                        result = self.scan(entrypoint, vault, ("Study/Topic",))
+                    self.assertEqual([call.args[0] for call in reads.call_args_list], expected)
+                    if entrypoint == "cards":
+                        self.assertEqual([card.source_path for card in result.cards], expected)
+                        self.assertTrue(all(card.back == "Body" for card in result.cards))
+                    else:
+                        self.assertEqual(result, ("definition", "study"))
+
+    def test_multiple_and_overlapping_filters_keep_order_without_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            names = ("Z/Last.md", "A/Sub/Nested.md", "A/First.md", "Other/Ignore.md")
+            for name in names:
+                path = vault / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("Body\n#definition", encoding="utf-8")
+            filters = ("Z", "A/Sub", "A", "A")
+            expected = [vault / name for name in ("A/First.md", "A/Sub/Nested.md", "Z/Last.md")]
+            self.assertEqual(
+                list(iter_markdown_note_paths(vault, include_folders=filters)), expected
+            )
+            result = self.scan("cards", vault, filters)
+            self.assertEqual([card.source_path for card in result.cards], expected)
+            self.assertEqual(self.scan("tags", vault, filters), ("definition",))
+
+    def test_directory_symlinks_are_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vault = root / "vault"
+            vault.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "Ignored.md").write_bytes(b"\xff")
+            (vault / "Linked").symlink_to(outside, target_is_directory=True)
+            self.assertEqual(list(iter_markdown_note_paths(vault)), [])
+            self.assertEqual(list(iter_markdown_note_paths(vault, include_folders=("Linked",))), [])
+
+    def test_empty_and_nonmatching_vaults_still_succeed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            self.assertEqual(self.scan("cards", vault).total_matches, 0)
+            self.assertEqual(self.scan("tags", vault), ())
+            (vault / "Other.md").write_text("Body\n#other", encoding="utf-8")
+            self.assertEqual(self.scan("cards", vault).total_matches, 0)
+            self.assertEqual(self.scan("tags", vault), ("other",))
 
 
 class TagExtractionTests(unittest.TestCase):

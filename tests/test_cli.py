@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import tempfile
 import unittest
@@ -19,6 +20,40 @@ def run_cli(argv: list[str]) -> tuple[int, str, str]:
 
 
 class CliTests(unittest.TestCase):
+    def test_scan_failures_prevent_delivery_and_preserve_existing_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            vault.mkdir()
+            (vault / "A.md").write_text("Body\n#definition", encoding="utf-8")
+            invalid = vault / "Z.md"
+            invalid.write_bytes(b"\xff")
+            output = Path(directory) / "existing.tsv"
+            original = b"Existing export must not be replaced\n"
+            output.write_bytes(original)
+            for failure in ("directory", "note"):
+                with self.subTest(failure=failure):
+                    with contextlib.ExitStack() as stack:
+                        if failure == "directory":
+                            stack.enter_context(
+                                mock.patch(
+                                    "obsidian_to_anki.scan_filters.os.scandir",
+                                    side_effect=PermissionError(
+                                        errno.EACCES, "Permission denied", str(vault)
+                                    ),
+                                )
+                            )
+                        deliver = stack.enter_context(mock.patch.object(cli, "deliver_cards"))
+                        exit_code, stdout, stderr = run_cli(
+                            ["--vault", str(vault), "--output", str(output), "--anki"]
+                        )
+                    self.assertEqual(exit_code, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertIn("Error: Cannot read", stderr)
+                    self.assertIn(str(vault if failure == "directory" else invalid), stderr)
+                    self.assertNotIn("No notes tagged", stdout + stderr)
+                    deliver.assert_not_called()
+                    self.assertEqual(output.read_bytes(), original)
+
     def test_main_requires_vault_and_output_or_anki_in_command_line_mode(self) -> None:
         exit_code, stdout, stderr = run_cli(["--vault", "/tmp/example-vault"])
 

@@ -181,6 +181,20 @@ The exporter also supports:
 - UTF-8 BOM-prefixed notes
 - dot-prefixed vault folders and files like `.obsidian/`, `.trash/`, and `.Hidden.md` being ignored during scans
 
+### Scan Errors
+
+Both card previews and Find Tags stop if a folder or Markdown file within the scan
+scope cannot be read, or if a note is not valid UTF-8 text. The error identifies
+the affected path and reason; an inaccessible vault is not reported as empty.
+Check access permissions for denied reads, or save incorrectly encoded notes as
+UTF-8, then retry.
+
+Failed scans do not return partial results or start TSV export or Anki sync.
+The CLI reports the error and exits with status `1`; the GUI displays it in the
+status area, details log, and an error dialog. Hidden entries and folders outside
+the selected folder filters are excluded before reading. A readable vault with
+no matching notes still completes normally.
+
 ## HTML Rendering
 
 When `--html` is enabled, the exporter converts simple note formatting into lightweight HTML suitable for Anki.
