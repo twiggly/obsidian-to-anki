@@ -1,9 +1,11 @@
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
 from obsidian_to_anki.anki import sync as anki_sync
 from obsidian_to_anki.anki.sync import fetch_note_type_fields, sync_cards_to_anki
+from obsidian_to_anki.anki.tracking import SyncTracker
 from obsidian_to_anki.models import ExportOptions, NoteCard
 
 
@@ -83,7 +85,10 @@ class AnkiSyncTests(unittest.TestCase):
                 [222],
             ],
         ) as invoke:
-            result = sync_cards_to_anki(options, build_cards())
+            with mock.patch.object(
+                anki_sync, "track_sync", return_value=nullcontext(SyncTracker())
+            ):
+                result = sync_cards_to_anki(options, build_cards())
 
         self.assertEqual(result.added_count, 1)
         self.assertEqual(result.updated_count, 1)

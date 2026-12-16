@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from ..models import (
     AnkiCatalog,
@@ -13,6 +14,7 @@ from ..models import (
     ExportOptions,
     NoteCard,
 )
+from ..sync_record import NoteWriteReceipt
 from .catalog import (
     check_anki_connection as check_anki_connection_impl,
 )
@@ -88,6 +90,7 @@ from .sync_engine import (
 from .sync_engine import (
     sync_cards_to_anki as sync_cards_to_anki_impl,
 )
+from .tracking import track_sync
 
 ANKI_MULTI_ACTION_BATCH_SIZE = 250
 
@@ -209,6 +212,19 @@ def sync_cards_to_anki(
     cards: Sequence[NoteCard],
     preflight_result: AnkiPreflightResult | None = None,
 ) -> AnkiSyncResult:
+    if not cards:
+        return _sync_cards_with_receipts(options, cards, preflight_result, [])
+    with track_sync(options, invoke=invoke_anki_connect) as tracker:
+        result = _sync_cards_with_receipts(options, cards, preflight_result, tracker.receipts)
+    return replace(result, tracking_warnings=tuple(tracker.warnings))
+
+
+def _sync_cards_with_receipts(
+    options: ExportOptions,
+    cards: Sequence[NoteCard],
+    preflight_result: AnkiPreflightResult | None,
+    receipts: list[NoteWriteReceipt],
+) -> AnkiSyncResult:
     return sync_cards_to_anki_impl(
         options,
         cards,
@@ -224,6 +240,7 @@ def sync_cards_to_anki(
         is_duplicate_note_error_fn=is_duplicate_note_error,
         build_existing_note_snapshot_fn=_build_existing_note_snapshot,
         preflight_result=preflight_result,
+        receipts=receipts,
     )
 
 

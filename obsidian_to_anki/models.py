@@ -87,6 +87,7 @@ class AnkiSyncResult:
     skipped_fronts: tuple[str, ...] = ()
     updated_fronts: tuple[str, ...] = ()
     timing: AnkiSyncTiming = field(default_factory=AnkiSyncTiming)
+    tracking_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

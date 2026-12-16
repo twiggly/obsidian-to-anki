@@ -284,6 +284,17 @@ def build_anki_section(app: object, parent: object) -> object:
         command=app.apply_recommended_deck_settings,
     )
     app.apply_deck_settings_button.grid(row=3, column=2, columnspan=2, sticky="e", pady=(4, 0))
+    app.review_missing_notes_button = ttk.Button(
+        anki_options, text="Review Missing Notes...", command=app.review_missing_notes
+    )
+    app.review_missing_notes_button.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+    attach_tooltip(
+        app.review_missing_notes_button,
+        "Review tracked Anki notes whose Obsidian source files are missing. "
+        "Possible moved sources are filename hints, not verified moves. Use Locate Source "
+        "to choose and confirm a path, or link existing notes here. Deleting notes with "
+        "possible matches requires extra acknowledgement. Ordinary sync never deletes notes.",
+    )
     attach_tooltip(
         app.apply_deck_settings_button,
         "Create or update a dedicated Anki deck preset for the selected deck. "

@@ -8,7 +8,11 @@ from obsidian_to_anki.models import (
     NoteCard,
     ScanResult,
 )
-from obsidian_to_anki.reporting import attach_delivery_report, build_delivery_report
+from obsidian_to_anki.reporting import (
+    attach_delivery_report,
+    build_delivery_report,
+    delivery_complete_message,
+)
 
 
 def build_scan_result(vault_path: Path) -> ScanResult:
@@ -28,6 +32,20 @@ def build_scan_result(vault_path: Path) -> ScanResult:
 
 
 class ReportingTests(unittest.TestCase):
+    def test_tracking_warnings_reach_summary_and_details_without_losing_sync_counts(self):
+        options = ExportOptions(Path("/vault"))
+        result = DeliveryResult(
+            sync_result=AnkiSyncResult(
+                2, 0, "Default", "Basic", tracking_warnings=("Local tracking is incomplete.",)
+            )
+        )
+        summary = delivery_complete_message(options, result, 0)
+        report = build_delivery_report(options, ScanResult([], [], 0, {}), result)
+        self.assertIn("Synced 2 cards", summary)
+        self.assertIn("Warning: Local tracking is incomplete.", summary)
+        self.assertIn("Local sync tracking warnings:", report)
+        self.assertIn("Local tracking is incomplete.", report)
+
     def test_build_delivery_report_includes_duplicates_and_sync_changes(self) -> None:
         scan_result = build_scan_result(Path("/tmp/vault"))
         delivery_result = DeliveryResult(

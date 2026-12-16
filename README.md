@@ -9,6 +9,7 @@ The project supports:
 - optional direct sync to Anki through [AnkiConnect](https://github.com/FooSoft/anki-connect)
 - duplicate handling for same-front notes
 - both TSV export and direct Anki sync in the same run
+- local sync records and confirmation-based review of missing source notes
 
 ## Install
 
@@ -56,6 +57,7 @@ When direct Anki sync is enabled in the GUI:
 - the connection indicator checks AnkiConnect automatically
 - the deck and note type dropdowns populate from AnkiConnect
 - existing notes can be skipped or updated
+- `Review Missing Notes...` reviews tracked notes separately; ordinary sync never deletes notes
 - `Install 'Term & Definition' Note Type` installs or updates the bundled `Term & Definition (Obsidian)` note type with forward and reverse cards
 - `Apply Recommended Deck Settings` creates or updates a dedicated deck preset for the selected deck
 - preview warns if Anki is unavailable or the recommended note type is not selected, but still opens so you can inspect cards
@@ -142,6 +144,103 @@ Direct sync uses [AnkiConnect](https://github.com/FooSoft/anki-connect). In both
 In the GUI, deck and note type choices are loaded from AnkiConnect and the app auto-selects front and back fields from the available field list. In the CLI, you can still specify the front and back fields explicitly.
 
 Matching existing notes are identified by the selected note type and the configured front field value.
+
+### Local Tracking and Missing Notes
+
+Direct sync from either the GUI or CLI automatically records notes **created by
+this app** in `~/.obsidian-to-anki-sync.json`. Updating or skipping an existing
+Anki note does not automatically adopt it. TSV export and preview do not create
+tracking records.
+
+Records associate an Anki note ID with its vault, source path, note type, fields,
+and verified Anki content. They are scoped to the connection URL, active Anki
+profile, and collection-media location. They do not modify your Obsidian files
+or add fields or tags to Anki. Back up this JSON file if you want to preserve the
+bindings; `Reset Settings` does not remove it. Losing the file leaves existing
+Anki notes unmanaged, not eligible for deletion.
+
+To include an existing collection:
+
+1. Open Anki, select the vault, deck, and note type, and enable direct sync.
+2. Choose `Review Missing Notes...`, then `Link Existing Notes...`.
+3. Use the same tags, folders, and formatting as your normal sync. Only unique,
+   exact rendered front/back matches are offered; already tracked, differing,
+   and ambiguous notes are excluded.
+4. Select the mappings you want to keep and confirm. Linking only saves local
+   bindings; it does not change Anki or Obsidian.
+
+Link while the source files still exist. The app cannot safely reconstruct a
+deleted file's ownership from an untracked Anki front alone.
+
+Missing-note review checks source paths throughout the selected vault, without
+the export tag/folder filters. Removing a tag, changing filters, or emptying a
+note does not make it missing. Hidden folders such as `.trash` remain excluded.
+Access errors stop review; existing unsupported or unreadable sources are never
+treated as proof of deletion.
+
+The review lists missing sources and protected notes for the selected deck and
+note type, with their source paths, note IDs, content, and total card counts.
+Notes changed in Anki since their last confirmed record and conflicting source
+bindings are protected. Nothing is selected initially. Unselected notes stay
+tracked and appear again later.
+
+On opening or refreshing the review, the existing vault inventory is also used
+to suggest files with the exact same filename (including case and extension).
+`Source file not found` means there are no matching filenames elsewhere;
+`Possible moved source (1 match)` or `Possible moved sources (N matches)` means
+there are possible locations to check. Candidate paths appear in the details.
+These are **filename hints, not proof of a move**: contents are not compared and
+renamed files will not match. Protection messages still take priority for notes
+with changed Anki content or conflicting bindings. No extra search runs during
+ordinary sync, and no binding is changed automatically.
+
+For one selected note with one suggested path, `Update Source...` opens the
+old/new-path confirmation directly. Use `Choose Another...` in that confirmation
+to choose a different suggestion or `Browse Manually...` for a renamed file.
+With zero or multiple suggestions, `Locate Source...` opens the chooser first,
+with nothing selected. Every route requires explicit confirmation; Cancel is
+the default.
+
+Select several notes to use `Update Sources...`. Every selected note must still
+exist in Anki and have exactly one suggested path, with a different destination
+for each note. Mixed or conflicting selections are disabled, with the blocking
+notes explained in the details panel; no qualifying subset is updated silently.
+The scrollable confirmation lists every word, note ID, and old/new path.
+To change one destination, cancel and locate that note separately.
+
+Updates validate every destination as a readable UTF-8 Markdown file inside the
+vault, recheck the review, and save all selected bindings together or none.
+Refresh the review to update suggestions. Filename matches remain suggestions,
+not proof of a move, even when only one match exists. Updating a source changes
+only its local binding and clears its binding-conflict flag; it preserves Anki
+content, review history, and protection for notes changed in Anki. **Normal
+sync still matches front text, not tracked IDs.** If the word was renamed, adjust
+its Anki front manually to match before syncing again. Moving the entire vault
+or changing the collection location does not automatically transfer old bindings.
+
+`Delete Selected...` opens a scrollable confirmation listing every selected note
+and its affected cards. Cancel is the default. When selected notes have possible
+source matches, the confirmation lists their paths and requires an unchecked
+acknowledgement that you reviewed those files and still want to delete the notes.
+If every recorded source path in scope is missing, files may have moved or cloud
+storage may be unavailable; check the vault and type `DELETE` to proceed.
+Both requirements apply when both conditions are present.
+Deletion removes **all cards belonging to each selected Anki note**, including
+reverse cards and cards in other decks. This app cannot undo deletion; keep an
+Anki backup. There is no automatic cleanup or CLI deletion command.
+
+Before deleting, the app rechecks sources and candidate paths, the collection, local records, note
+contents, and card/deck membership. Changed reviews must be refreshed and
+confirmed again. Do not switch Anki profiles during an operation: filesystem
+and Anki checks are not one atomic transaction. Uncertain requests are never
+automatically retried; only verified deletions are removed from the local record.
+
+Tracking warnings appear in the GUI status/details and CLI output. Successful
+Anki writes may still have occurred when recording them fails. Corrupt or
+unsupported records are not overwritten, and cleanup is unavailable until they
+are resolved. Concurrent sync, linking, source updates, and deletion operations are blocked by
+`~/.obsidian-to-anki-sync.json.lock`. If a process crashes, close all app and CLI
+instances before removing that lock file, then reopen the review.
 
 ## Note Format
 
@@ -249,6 +348,8 @@ Key modules inside `obsidian_to_anki/`:
 - `anki/`: direct AnkiConnect client, catalog, existing-note lookup, and sync engine
 - `anki_sync.py`: compatibility facade for the `anki/` subpackage
 - `delivery.py`: shared export and sync orchestration
+- `sync_record.py`: validated, atomic local tracking records and operation locking
+- `missing_notes.py`: read-only review, explicit linking, and confirmed deletion
 - `scanner.py`: compatibility facade for note scanning helpers
 - `scan_filters.py`: vault path and folder filtering logic
 - `note_parser.py`: frontmatter and tag extraction
@@ -276,6 +377,16 @@ or:
 ```bash
 python3.15 -m unittest discover -s tests -v
 ```
+
+The ordinary suite does not open windows or contact Anki. On a desktop with
+Tkinter, you can also run the opt-in native missing-note review smoke test:
+
+```bash
+OBSIDIAN_TK_SMOKE=1 python3.15 -m unittest tests.test_gui_missing_notes.MissingNotesTkSmokeTests -v
+```
+
+It uses temporary settings/records and mocked Anki responses, including for the
+typed deletion confirmation. No real Anki notes are changed.
 
 ## Development Checks
 

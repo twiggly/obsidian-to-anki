@@ -1,9 +1,11 @@
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
 from obsidian_to_anki.anki import sync
+from obsidian_to_anki.anki.tracking import SyncTracker
 from obsidian_to_anki.common import unexpected_error_message
 from obsidian_to_anki.gui import tasks
 from obsidian_to_anki.gui.tasks import (
@@ -217,7 +219,10 @@ class GuiTaskTests(unittest.TestCase):
                 )
                 on_success = mock.Mock()
                 on_error = mock.Mock()
-                with mock.patch.object(sync, "invoke_anki_connect", return_value=[123]) as invoke:
+                with (
+                    mock.patch.object(sync, "invoke_anki_connect", return_value=[123]) as invoke,
+                    mock.patch.object(sync, "track_sync", return_value=nullcontext(SyncTracker())),
+                ):
                     run_delivery_callbacks(
                         options,
                         scan_result,
