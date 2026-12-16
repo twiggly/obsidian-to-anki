@@ -1,9 +1,10 @@
 PYTHON ?= $(if $(shell test -x .venv/bin/python && printf yes),.venv/bin/python,python3.15)
 
-.PHONY: help test test-native smoke-install lint format format-check check sync-main branch pr finish
+.PHONY: help setup test test-native smoke-install lint format format-check check sync-main branch pr finish
 
 help:
 	@printf '%s\n' \
+		'make setup                Create or refresh the editable development environment' \
 		'make test                 Run the test suite' \
 		'make test-native          Include native Tk tests (requires a desktop)' \
 		'make smoke-install        Test a fresh installation outside the checkout' \
@@ -16,6 +17,9 @@ help:
 		'make pr                   Check and push committed changes; create or reuse an open PR' \
 		'make finish BRANCH=name   Update main and safely delete one fully merged local branch' \
 		'Python: executable .venv/bin/python, otherwise python3.15; override with PYTHON=...'
+
+setup:
+	"$(PYTHON)" -I scripts/setup_dev.py
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v

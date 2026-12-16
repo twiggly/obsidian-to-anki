@@ -21,6 +21,8 @@ python3.15 -m pip install .
 ```
 
 That installs a console script named `obsidian-to-anki`.
+For an editable checkout, follow the [development setup](#development-setup)
+below, especially if iCloud Drive manages the project folder.
 
 ## Usage
 
@@ -497,13 +499,42 @@ scaling measurements and the disposable collection checks. The
 [P3 verification notes](docs/p3-verification.md) cover Anki text import,
 repeat sync timing and the preview confirmation tests.
 
-Install the optional development tools in a virtual environment, using Python 3.15
-or newer:
+### Development setup
+
+Run this from the repository root for the first install and again whenever
+you delete `.venv` or need to refresh your development tools.
 
 ```bash
-python3.15 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
+make setup
 ```
+
+The command creates or reuses `.venv`, installs the checkout in editable mode with
+the development tools, and runs `obsidian-to-anki --help` from a temporary
+directory outside the checkout. Installation may need network access. To
+choose a specific Python 3.15 or newer for a new environment, run
+`make setup PYTHON=/path/to/python3.15`.
+
+On macOS, iCloud Drive can mark files under `.venv` as hidden. Python then
+skips the editable install's `.pth` file, so the installed command can fail
+with `ModuleNotFoundError`. Setup keeps the libraries in `.venv/lib.nosync`
+and creates a relative link from `.venv/lib`. Only the libraries are excluded
+from sync. Other platforms use the standard virtual environment layout.
+
+Running `python -m venv .venv` alone bypasses this setup. On macOS,
+`make setup` converts an existing standard environment by copying the
+library directory before switching the link. Allow space for one extra copy.
+If setup reports conflicting library paths or an unexpected link, inspect
+them before moving the old environment aside and running `make setup` again.
+
+To use the installed command from another directory, activate the environment
+first or use the full path to `.venv/bin/obsidian-to-anki`.
+
+```bash
+source .venv/bin/activate
+obsidian-to-anki --help
+```
+
+### Local checks
 
 Run the checks before submitting changes.
 
@@ -522,16 +553,16 @@ Python 3.15 and formats to a 100-character line length. Use `make lint` or
 The app and `make test` do not require Ruff.
 
 The development dependency pins Ruff to `0.17.1` so local and GitHub installations
-use the same version. Rerun the development install command above to align an
-existing environment with the pin. To update Ruff, change the pin in
+use the same version. Rerun `make setup` to align an existing environment with
+the pin. To update Ruff, change the pin in
 `pyproject.toml`, reinstall the development dependencies, and run `make check`
 before committing the update.
 
 All Python-based Make targets prefer an executable `.venv/bin/python` when present
 and otherwise use `python3.15` from your PATH. You do not need to activate the virtual
 environment. An explicit `PYTHON` environment variable or command-line assignment
-overrides this selection, for example `make test PYTHON=python3.15`. Make does not
-install development tools automatically.
+overrides this selection, for example `make test PYTHON=python3.15`. Only
+`make setup` installs development tools.
 
 ### Automatic GitHub Checks
 

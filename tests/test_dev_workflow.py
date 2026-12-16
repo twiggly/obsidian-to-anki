@@ -158,6 +158,16 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.assert_success(self.run_make("smoke-install", "PYTHON=override-python"))
         self.assertEqual(self.commands(), ["override scripts/smoke_install.py"])
 
+    def test_setup_bootstraps_with_selected_python_and_propagates_failures(self) -> None:
+        command = "-I scripts/setup_dev.py"
+        self.assert_success(self.run_make("setup"))
+        self.assertEqual(self.commands(), [f"fallback {command}"])
+        self.add_virtualenv()
+        self.assert_success(self.run_make("setup", "PYTHON=override-python"))
+        self.assertEqual(self.commands(), [f"override {command}"])
+        self.assertNotEqual(self.run_make("setup", FAIL_COMMAND=command).returncode, 0)
+        self.assertEqual(self.commands(), [f"virtualenv {command}"])
+
     def test_check_falls_back_when_project_python_is_missing_or_not_executable(self) -> None:
         for state in ("missing", "not executable"):
             with self.subTest(state=state):
