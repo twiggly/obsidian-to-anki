@@ -702,6 +702,7 @@ class GuiMissingNoteTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("OBSIDIAN_TK_SMOKE") == "1", "Opt-in native Tk smoke test")
 class MissingNotesTkSmokeTests(unittest.TestCase):
+    # Tk 9.0 skips <<TreeviewSelect>> if a withdrawn parent keeps the tree unmapped.
     def test_native_bulk_confirmation_save_cancel_and_stale_target(self):
         import tkinter as tk
         from tkinter import ttk
@@ -713,7 +714,7 @@ class MissingNotesTkSmokeTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.bulk_review()
         root = tk.Tk()
-        root.withdraw()
+        root.update()
         self.addCleanup(root.destroy)
         app = SimpleNamespace(
             root=root,
@@ -779,6 +780,7 @@ class MissingNotesTkSmokeTests(unittest.TestCase):
             dialog = gui.MissingNotesDialog(app, fixture.options)
             self.addCleanup(dialog.close)
             root.update()
+            self.assertTrue(dialog.tree.winfo_ismapped())
             dialog.tree.selection_set("1", "2")
             root.update()
             self.assertEqual(dialog.locate_button.cget("text"), "Update Sources...")
@@ -906,7 +908,7 @@ class MissingNotesTkSmokeTests(unittest.TestCase):
             card = scan_cards(options).cards[0]
             anki.add(1, back=card.back)
             root = tk.Tk()
-            root.withdraw()
+            root.update()
             self.addCleanup(root.destroy)
 
             def immediate(root, operation, success, error):
@@ -973,6 +975,7 @@ class MissingNotesTkSmokeTests(unittest.TestCase):
                 gui.open_missing_notes(app)
                 dialog = app._missing_review_dialog
                 root.update()
+                self.assertTrue(dialog.tree.winfo_ismapped())
                 self.assertEqual(dialog.tree.selection(), ())
                 dialog.switch_mode()
                 root.update()
