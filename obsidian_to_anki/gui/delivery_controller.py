@@ -10,6 +10,7 @@ from ..models import (
     ExportOptions,
     ScanResult,
 )
+from .missing_notes import sync_review_button_state
 from .state import report_gui_error
 
 
@@ -41,6 +42,7 @@ def set_busy(app: object, busy: bool) -> None:
                 app.apply_deck_settings_button.state(["disabled"])
     app.set_selected_tags_in_listbox(app.get_selected_tags_from_listbox())
     app.set_folder_filters_in_listbox(app.get_folder_filters_from_listbox())
+    sync_review_button_state(app)
 
 
 def log(app: object, message: str) -> None:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
@@ -18,7 +17,7 @@ from .common import (
 from .html_render import markdownish_to_html
 from .models import ExportError, ExportOptions, NoteCard, ScanResult
 from .note_parser import extract_tags, split_frontmatter
-from .scan_filters import iter_markdown_note_paths, note_matches_folder_filters
+from .scan_filters import iter_markdown_note_paths
 
 
 def scan_cards(options: ExportOptions, preview_limit: int = PREVIEW_CARD_LIMIT) -> ScanResult:
@@ -57,28 +56,35 @@ def scan_cards(options: ExportOptions, preview_limit: int = PREVIEW_CARD_LIMIT) 
     )
 
 
+def _iter_parsed_notes(
+    vault_path: Path,
+    include_folders: tuple[str, ...],
+) -> Iterator[tuple[Path, str, set[str]]]:
+    for path in iter_markdown_note_paths(vault_path, include_folders=include_folders):
+        try:
+            raw_text = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ExportError(
+                f"Cannot read note '{path}': the file must be saved as UTF-8 text."
+            ) from exc
+        except OSError as exc:
+            message = f"Cannot read note '{path}': {exc.strerror or str(exc)}"
+            if isinstance(exc, PermissionError):
+                message += ". Check access permissions and try again."
+            raise ExportError(message) from exc
+
+        frontmatter, body = split_frontmatter(raw_text)
+        yield path, body, extract_tags(frontmatter, body)
+
+
 def scan_vault_tags(
     vault_path: Path,
     include_folders: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     validate_vault_path(vault_path)
     tags: set[str] = set()
-
-    for path in iter_markdown_note_paths(vault_path):
-        if not note_matches_folder_filters(path, vault_path, include_folders):
-            continue
-
-        try:
-            raw_text = path.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            print(f"Skipping unreadable file (not UTF-8): {path}", file=sys.stderr)
-            continue
-        except OSError as exc:
-            print(f"Skipping unreadable file {path}: {exc}", file=sys.stderr)
-            continue
-
-        frontmatter, body = split_frontmatter(raw_text)
-        tags.update(extract_tags(frontmatter, body))
+    for _, _, note_tags in _iter_parsed_notes(vault_path, include_folders):
+        tags.update(note_tags)
 
     return tuple(sorted(tags, key=str.casefold))
 
@@ -215,22 +221,7 @@ def iter_cards(
     flatten_note_links: bool,
     include_folders: tuple[str, ...],
 ) -> Iterator[NoteCard]:
-    for path in iter_markdown_note_paths(vault_path):
-        if not note_matches_folder_filters(path, vault_path, include_folders):
-            continue
-
-        try:
-            raw_text = path.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            print(f"Skipping unreadable file (not UTF-8): {path}", file=sys.stderr)
-            continue
-        except OSError as exc:
-            print(f"Skipping unreadable file {path}: {exc}", file=sys.stderr)
-            continue
-
-        frontmatter, body = split_frontmatter(raw_text)
-        tags = extract_tags(frontmatter, body)
-
+    for path, body, tags in _iter_parsed_notes(vault_path, include_folders):
         if not any(target_tag in tags for target_tag in target_tags):
             continue
 

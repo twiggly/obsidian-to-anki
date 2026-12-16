@@ -120,6 +120,7 @@ from .logic import (
     preview_ready_message,
     recommended_deck_settings_confirmation_message,
 )
+from .missing_notes import open_missing_notes, sync_review_button_state
 from .preview import show_preview_dialog
 from .selection_controller import (
     add_folder_filter as add_folder_filter_helper,
@@ -253,11 +254,17 @@ class ExporterApp:
 
     def build_ui(self) -> None:
         build_main_window(self)
+        for variable in (self.vault_var, self.sync_to_anki_var, self.anki_connection_var):
+            variable.trace_add("write", lambda *_: sync_review_button_state(self))
+        sync_review_button_state(self)
         self.sync_status_details_visibility()
         if hasattr(self.root, "bind"):
             self.root.bind("<FocusIn>", self.on_root_focus, add="+")
 
     def apply_default_settings(self) -> None:
+        dialog = getattr(self, "_missing_review_dialog", None)
+        if dialog is not None:
+            dialog.close(force=True)
         invalidate_anki_refreshes(self)
         apply_default_settings_helper(
             self,
@@ -288,7 +295,13 @@ class ExporterApp:
         save_gui_settings(self.collect_settings())
 
     def close(self) -> None:
+        dialog = getattr(self, "_missing_review_dialog", None)
+        if dialog is not None and dialog.writing:
+            self.status_var.set("Please wait for the confirmed missing-note operation to finish.")
+            return
         self._closing = True
+        if dialog is not None:
+            dialog.close(force=True)
         invalidate_anki_refreshes(self)
         self.cancel_anki_connection_refresh()
         self.stop_anki_connection_polling()
@@ -744,6 +757,9 @@ class ExporterApp:
             start_preview_scan=start_preview_scan,
             messagebox_module=messagebox,
         )
+
+    def review_missing_notes(self) -> None:
+        open_missing_notes(self)
 
     def finish_preview_success(
         self,

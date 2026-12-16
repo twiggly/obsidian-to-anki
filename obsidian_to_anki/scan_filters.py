@@ -62,13 +62,43 @@ def is_hidden_vault_entry(path: Path, vault_path: Path) -> bool:
     return any(part.startswith(".") for part in relative_parts)
 
 
-def iter_markdown_note_paths(vault_path: Path) -> Iterator[Path]:
+def _folder_is_in_scan_scope(relative_folder: str, include_folders: tuple[str, ...]) -> bool:
+    return not include_folders or any(
+        relative_folder == folder
+        or relative_folder.startswith(folder + "/")
+        or folder.startswith(relative_folder + "/")
+        for folder in include_folders
+    )
+
+
+def iter_markdown_note_paths(
+    vault_path: Path, *, include_folders: tuple[str, ...] = ()
+) -> Iterator[Path]:
     validate_vault_path(vault_path)
-    for root, dirnames, filenames in os.walk(vault_path, topdown=True):
-        dirnames[:] = sorted(directory for directory in dirnames if not directory.startswith("."))
+
+    def report_directory_error(error: OSError) -> None:
+        path = error.filename or vault_path
+        message = f"Cannot read vault folder '{path}': {error.strerror or str(error)}"
+        if isinstance(error, PermissionError):
+            message += ". Check access permissions and try again."
+        raise ExportError(message) from error
+
+    for root, dirnames, filenames in os.walk(
+        vault_path, topdown=True, onerror=report_directory_error
+    ):
+        dirnames[:] = sorted(
+            directory
+            for directory in dirnames
+            if not directory.startswith(".")
+            and _folder_is_in_scan_scope(
+                (Path(root) / directory).relative_to(vault_path).as_posix(), include_folders
+            )
+        )
         for filename in sorted(filenames):
             if filename.startswith("."):
                 continue
             path = Path(root) / filename
-            if path.suffix.casefold() == ".md":
+            if path.suffix.casefold() == ".md" and note_matches_folder_filters(
+                path, vault_path, include_folders
+            ):
                 yield path

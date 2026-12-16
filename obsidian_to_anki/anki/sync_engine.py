@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from time import perf_counter
 
 from ..models import (
@@ -12,6 +13,7 @@ from ..models import (
     ExportOptions,
     NoteCard,
 )
+from ..sync_record import NoteWriteReceipt
 from .connect_client import AnkiConnectError, unexpected_anki_response_message
 from .existing_notes import ExistingAnkiNote, PendingExistingNoteUpdate
 
@@ -84,11 +86,18 @@ class _PreparedSync:
 
 @dataclass
 class _SyncChanges:
-    notes_to_add: list[tuple[dict[str, object], str]] = field(default_factory=list)
+    notes_to_add: list[tuple[dict[str, object], str, Path]] = field(default_factory=list)
     existing_updates: list[PendingExistingNoteUpdate] = field(default_factory=list)
+    update_receipts: list[NoteWriteReceipt] = field(default_factory=list)
     skipped_fronts: list[str] = field(default_factory=list)
     updated_fronts: list[str] = field(default_factory=list)
     added_count: int = 0
+
+
+def _write_receipt(
+    source: Path, note_id: int, operation: str, note: dict[str, object]
+) -> NoteWriteReceipt:
+    return NoteWriteReceipt(source, note_id, operation, tuple(sorted(note["fields"].items())))
 
 
 def _prepare_sync(
@@ -143,6 +152,7 @@ def _prepare_sync(
 def _plan_sync_changes(
     options: ExportOptions,
     prepared: _PreparedSync,
+    cards: Sequence[NoteCard],
     *,
     note_front_value_fn: Callable[[dict[str, object], str], str],
     build_existing_note_update_plan_fn: Callable[
@@ -151,10 +161,10 @@ def _plan_sync_changes(
     ],
 ) -> _SyncChanges:
     changes = _SyncChanges()
-    for note, allowed in zip(prepared.notes, prepared.can_add, strict=True):
+    for note, allowed, card in zip(prepared.notes, prepared.can_add, cards, strict=True):
         front_value = note_front_value_fn(note, options.anki_front_field)
         if allowed:
-            changes.notes_to_add.append((note, front_value))
+            changes.notes_to_add.append((note, front_value, card.source_path))
             continue
         if options.anki_existing_notes == "update":
             update_plan = build_existing_note_update_plan_fn(
@@ -162,6 +172,9 @@ def _plan_sync_changes(
             )
             if update_plan is not None:
                 changes.existing_updates.append(update_plan)
+                changes.update_receipts.append(
+                    _write_receipt(card.source_path, update_plan.note_id, "update", note)
+                )
                 changes.updated_fronts.append(front_value)
                 continue
         changes.skipped_fronts.append(front_value)
@@ -172,6 +185,7 @@ def _add_new_notes(
     options: ExportOptions,
     changes: _SyncChanges,
     existing_notes_by_front: dict[str, list[ExistingAnkiNote]],
+    receipts: list[NoteWriteReceipt],
     *,
     add_notes_batch_fn: Callable[[str, Sequence[dict[str, object]]], list[int | None]],
     add_single_note_fn: Callable[[str, dict[str, object]], int],
@@ -186,7 +200,7 @@ def _add_new_notes(
     if not changes.notes_to_add:
         return
 
-    pending_notes = [note for note, _ in changes.notes_to_add]
+    pending_notes = [note for note, _, _ in changes.notes_to_add]
     try:
         added_note_ids = add_notes_batch_fn(options.anki_connect_url, pending_notes)
     except AnkiConnectError as exc:
@@ -194,10 +208,19 @@ def _add_new_notes(
             raise
         added_note_ids = [None] * len(pending_notes)
 
-    for (note, front_value), note_id in zip(changes.notes_to_add, added_note_ids, strict=True):
+    # Preserve all confirmed batch IDs before a later single-note fallback can fail.
+    receipts.extend(
+        _write_receipt(source, note_id, "add", note)
+        for (note, _, source), note_id in zip(changes.notes_to_add, added_note_ids, strict=True)
+        if note_id is not None
+    )
+    for (note, front_value, source), note_id in zip(
+        changes.notes_to_add, added_note_ids, strict=True
+    ):
         if note_id is None:
             try:
                 note_id = add_single_note_fn(options.anki_connect_url, note)
+                receipts.append(_write_receipt(source, note_id, "add", note))
             except AnkiConnectError as exc:
                 if not is_duplicate_note_error_fn(
                     exc.raw_error if exc.raw_error is not None else str(exc)
@@ -209,6 +232,7 @@ def _add_new_notes(
                     )
                     if update_plan is not None:
                         apply_existing_note_updates_fn(options.anki_connect_url, [update_plan])
+                        receipts.append(_write_receipt(source, update_plan.note_id, "update", note))
                         changes.updated_fronts.append(front_value)
                         continue
                 changes.skipped_fronts.append(front_value)
@@ -310,7 +334,9 @@ def sync_cards_to_anki(
     is_duplicate_note_error_fn: Callable[[object], bool],
     build_existing_note_snapshot_fn: Callable[[int, dict[str, object]], ExistingAnkiNote],
     preflight_result: AnkiPreflightResult | None = None,
+    receipts: list[NoteWriteReceipt] | None = None,
 ) -> AnkiSyncResult:
+    receipts = receipts if receipts is not None else []
     if preflight_result is not None:
         if (
             len(preflight_result.notes) != len(cards)
@@ -341,14 +367,17 @@ def sync_cards_to_anki(
     changes = _plan_sync_changes(
         options,
         prepared,
+        cards,
         note_front_value_fn=note_front_value_fn,
         build_existing_note_update_plan_fn=build_existing_note_update_plan_fn,
     )
     apply_existing_note_updates_fn(options.anki_connect_url, changes.existing_updates)
+    receipts.extend(changes.update_receipts)
     _add_new_notes(
         options,
         changes,
         prepared.existing_notes_by_front,
+        receipts,
         add_notes_batch_fn=add_notes_batch_fn,
         add_single_note_fn=add_single_note_fn,
         is_duplicate_note_error_fn=is_duplicate_note_error_fn,

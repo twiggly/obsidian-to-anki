@@ -81,6 +81,20 @@ def _start_task[**Args](
     threading.Thread(target=worker, daemon=True).start()
 
 
+def start_missing_note_task(
+    root: tk.Misc,
+    operation: Callable[[], object],
+    on_success: Callable[[object], None],
+    on_error: _ErrorCallback,
+) -> None:
+    _start_task(
+        root,
+        lambda success, error: _run_task(operation, "missing-note review", success, error),
+        on_success,
+        on_error,
+    )
+
+
 def run_preview_scan_callbacks(
     options: ExportOptions,
     on_success: Callable[

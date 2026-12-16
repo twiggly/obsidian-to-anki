@@ -1,9 +1,11 @@
 import unittest
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 from obsidian_to_anki.anki.sync import OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME
-from obsidian_to_anki.gui import ExporterApp
+from obsidian_to_anki.gui import ExporterApp, tasks
 from obsidian_to_anki.gui import app as gui
 from obsidian_to_anki.gui.logic import FormValidationError
 from obsidian_to_anki.models import (
@@ -182,6 +184,62 @@ def build_controller() -> ExporterApp:
 
 
 class GuiControllerTests(unittest.TestCase):
+    def test_failed_scans_show_errors_without_publishing_partial_results(self) -> None:
+        with TemporaryDirectory() as directory:
+            vault = Path(directory).resolve()
+            (vault / "A.md").write_text("Body\n#newtag\n#definition", encoding="utf-8")
+            invalid = vault / "Z.md"
+            invalid.write_bytes(b"\xff")
+            for operation in ("preview", "tags"):
+                with self.subTest(operation=operation):
+                    app = build_controller()
+                    app.vault_var.set(str(vault))
+                    app.anki_note_type_var.set(OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME)
+                    app.sync_to_anki_var.set(True)
+                    app.tag_combobox.values = ("definition", "existing")
+                    preflight = mock.Mock()
+                    with (
+                        mock.patch.object(gui, "messagebox") as dialogs,
+                        mock.patch.object(gui, "show_preview_dialog") as preview,
+                        mock.patch.object(tasks, "deliver_cards") as deliver,
+                        mock.patch.object(tasks.threading, "Thread") as thread,
+                        mock.patch.object(
+                            tasks,
+                            "run_preview_scan_callbacks",
+                            side_effect=partial(
+                                tasks.run_preview_scan_callbacks, preflight_fn=preflight
+                            ),
+                        ),
+                    ):
+                        if operation == "preview":
+                            app.start_preview()
+                        else:
+                            app.scan_vault_tags()
+                        self.assertTrue(app.is_busy)
+                        thread.call_args.kwargs["target"]()
+                        self.assertTrue(app.is_busy)
+                        dialogs.showerror.assert_not_called()
+                        self.assertEqual(len(app.root.after_calls), 1)
+                        app.root.after_calls[0][1]()
+
+                    self.assertFalse(app.is_busy)
+                    self.assertEqual(app.preview_button.calls[-1], ["!disabled"])
+                    self.assertEqual(app.tag_scan_button.calls[-1], ["!disabled"])
+                    self.assertEqual(app.selected_tags, ["definition"])
+                    self.assertEqual(app.tag_var.get(), "definition")
+                    self.assertEqual(app.tag_combobox.values, ("definition", "existing"))
+                    message = f"Cannot read note '{invalid}': the file must be saved as UTF-8 text."
+                    self.assertEqual(app.status_var.get(), message)
+                    app.log.assert_any_call(f"Error: {message}")
+                    dialogs.showerror.assert_called_once_with(
+                        "Preview failed" if operation == "preview" else "Tag scan failed", message
+                    )
+                    dialogs.showinfo.assert_not_called()
+                    preflight.assert_not_called()
+                    preview.assert_not_called()
+                    deliver.assert_not_called()
+                    app.begin_delivery.assert_not_called()
+
     def test_scan_vault_tags_kicks_off_background_tag_scan(self) -> None:
         app = build_controller()
 

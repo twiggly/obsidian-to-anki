@@ -69,6 +69,7 @@ def delivery_complete_message(
         if sync_result.skipped_count:
             sync_message += f" Skipped {sync_result.skipped_count} existing notes."
         message_parts.append(sync_message)
+        message_parts.extend(f"Warning: {warning}" for warning in sync_result.tracking_warnings)
 
     message = " ".join(message_parts) or "Completed processing cards."
     if duplicate_count:
@@ -97,6 +98,10 @@ def build_delivery_report(
         lines.append("")
 
     sync_result = delivery_result.sync_result
+    if sync_result is not None and sync_result.tracking_warnings:
+        lines.append("Local sync tracking warnings:")
+        lines.extend(f"- {warning}" for warning in sync_result.tracking_warnings)
+        lines.append("")
     if sync_result is not None and sync_result.skipped_fronts:
         lines.append("Existing Anki notes skipped:")
         for front in sync_result.skipped_fronts:
