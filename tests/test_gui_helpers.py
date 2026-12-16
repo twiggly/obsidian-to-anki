@@ -150,6 +150,20 @@ class OptionBehaviorTests(unittest.TestCase):
         self.assertEqual(front_combobox.values, ("Front", "Back", "Extra"))
         self.assertEqual(back_combobox.values, ("Front", "Back", "Extra"))
 
+    def test_anki_field_choices_never_assign_the_front_as_the_back(self) -> None:
+        for fields, saved_front, saved_back, expected in (
+            (("Back", "Extra"), "Front", "Back", ("Back", "Extra")),
+            (("Question", "Answer"), "Answer", "Answer", ("Answer", "Question")),
+            (("Question", "Answer"), "Answer", "Question", ("Answer", "Question")),
+            (("Text",), "Front", "Back", ("Text", "")),
+            ((), "Front", "Back", ("", "")),
+        ):
+            with self.subTest(fields=fields, front=saved_front, back=saved_back):
+                front, back = FakeCombobox(), FakeCombobox()
+                resolved = set_anki_field_choices(front, back, fields, saved_front, saved_back)
+                self.assertEqual(resolved, expected)
+                self.assertEqual((front.current_value, back.current_value), expected)
+
     def test_attach_tooltip_registers_hover_bindings(self) -> None:
         widget = FakeWidget()
 

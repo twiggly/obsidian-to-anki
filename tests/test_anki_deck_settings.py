@@ -64,7 +64,6 @@ class AnkiDeckSettingsTests(unittest.TestCase):
                     "lapse": {"delays": [10]},
                 },
                 True,
-                True,
             ]
         )
 
@@ -76,7 +75,32 @@ class AnkiDeckSettingsTests(unittest.TestCase):
 
         self.assertFalse(result.created)
         self.assertEqual(invoke.call_args_list[1].args[1], "saveDeckConfig")
-        self.assertEqual(invoke.call_args_list[2].args[1], "setDeckConfigId")
+        self.assertEqual(invoke.call_count, 2)
+
+    def test_failed_assignment_reports_the_saved_preset(self) -> None:
+        invoke = mock.Mock(side_effect=[{"id": 1, "name": "Shared"}, 7, True, False])
+        with self.assertRaises(AnkiConnectError) as error:
+            apply_recommended_deck_settings("url", "Study", invoke_anki_connect_fn=invoke)
+        message = str(error.exception)
+        self.assertIn("assign", message.lower())
+        self.assertIn("saved", message.lower())
+        self.assertIn("Term & Definition (Obsidian) - Study", message)
+        self.assertEqual(invoke.call_count, 4)
+
+    def test_malformed_clone_id_stops_before_save_and_assignment(self) -> None:
+        for invalid_id in (True, 0, -1, None, 1):
+            with self.subTest(invalid_id=invalid_id):
+                invoke = mock.Mock(side_effect=[{"id": 1, "name": "Shared"}, invalid_id])
+                with self.assertRaises(AnkiConnectError) as error:
+                    apply_recommended_deck_settings("url", "Study", invoke_anki_connect_fn=invoke)
+                self.assertTrue(error.exception.uncertain)
+                self.assertEqual(invoke.call_count, 2)
+
+    def test_malformed_source_settings_fail_before_clone(self) -> None:
+        invoke = mock.Mock(return_value={"id": 1, "name": "Shared", "new": None})
+        with self.assertRaises(AnkiConnectError):
+            apply_recommended_deck_settings("url", "Study", invoke_anki_connect_fn=invoke)
+        invoke.assert_called_once()
 
     def test_apply_recommended_deck_settings_requires_deck_name(self) -> None:
         with self.assertRaises(AnkiConnectError) as context:

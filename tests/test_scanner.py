@@ -1,14 +1,20 @@
+import csv
 import errno
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from obsidian_to_anki.anki.existing_notes import ExistingAnkiNote, build_existing_note_update_plan
+from obsidian_to_anki.anki.sync import build_anki_notes
 from obsidian_to_anki.body_cleanup import clean_body
-from obsidian_to_anki.exporting import run_export
-from obsidian_to_anki.models import ExportError, ExportOptions
+from obsidian_to_anki.exporting import run_export, write_tsv_to_handle
+from obsidian_to_anki.models import DeliveryResult, ExportError, ExportOptions
 from obsidian_to_anki.note_parser import extract_frontmatter_tags, extract_tags
+from obsidian_to_anki.preview_render import preview_sections_for_card
+from obsidian_to_anki.reporting import build_delivery_report
 from obsidian_to_anki.scan_filters import iter_markdown_note_paths
 from obsidian_to_anki.scanner_engine import scan_cards, scan_vault_tags
 
@@ -393,6 +399,61 @@ class ValidationTests(unittest.TestCase):
 
             self.assertEqual(result.total_matches, 0)
 
+    def test_html_label_survives_preview_tsv_and_anki_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "Term.md").write_text("noun\n#definition", encoding="utf-8")
+            options = ExportOptions(vault, html_output=True, anki_existing_notes="update")
+            result = scan_cards(options)
+
+        sections = preview_sections_for_card(result.preview_cards[0], html_output=True)
+        self.assertIn(("Back:", "noun"), sections)
+        tsv = io.StringIO()
+        write_tsv_to_handle(tsv, result.cards)
+        tsv.seek(0)
+        self.assertEqual(next(csv.reader(tsv, delimiter="\t"))[1], "<div>noun</div>")
+        note = build_anki_notes(options, result.cards)[0]
+        existing = ExistingAnkiNote(1, {"Front": "Term", "Back": "previous"}, frozenset())
+        plan = build_existing_note_update_plan(options, note, {"Term": [existing]})
+        self.assertEqual(plan.fields_to_update, {"Front": "Term", "Back": "<div>noun</div>"})
+
+    def test_scan_skips_an_empty_html_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "Term.md").write_text("meaning\n#definition", encoding="utf-8")
+            with mock.patch(
+                "obsidian_to_anki.scanner_engine.markdownish_to_html", return_value="  "
+            ):
+                result = scan_cards(ExportOptions(vault, html_output=True))
+        self.assertEqual(result.cards, [])
+        self.assertEqual(result.preview_cards, [])
+
+    def test_format_controls_alone_cannot_replace_a_back(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "Invisible.md").write_text("\u200b\u200d\u00ad\n#definition", encoding="utf-8")
+            (vault / "Visible.md").write_text("A\u200dB\n#definition", encoding="utf-8")
+            for html in (True, False):
+                result = scan_cards(ExportOptions(vault, html_output=html))
+                self.assertEqual([card.front for card in result.cards], ["Visible"])
+                self.assertIn("A\u200dB", result.cards[0].back)
+
+    def test_html_skips_markup_only_backs_and_preserves_literal_markup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            for name, body in (
+                ("Empty code", "```\n\n```"),
+                ("Empty emphasis", "** **"),
+                ("Literal", "<div>"),
+            ):
+                (vault / f"{name}.md").write_text(f"{body}\n#definition", encoding="utf-8")
+            result = scan_cards(ExportOptions(vault, html_output=True))
+            plain = scan_cards(ExportOptions(vault))
+
+        self.assertEqual([card.front for card in result.cards], ["Literal"])
+        self.assertEqual(result.cards[0].back, "<div>&lt;div&gt;</div>")
+        self.assertEqual(plain.total_matches, 3)
+
     def test_iter_markdown_note_paths_is_case_insensitive(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             vault_path = Path(temp_dir)
@@ -501,6 +562,52 @@ class ValidationTests(unittest.TestCase):
                 result.duplicate_resolutions,
                 {"Term": ("Term (A)", "Term (B)")},
             )
+
+    def test_suffix_reserves_natural_fronts_across_all_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            options = ExportOptions(vault, duplicate_handling="suffix")
+            for name in ("Term (A).md", "A/Term.md", "B/Term.md"):
+                path = vault / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("meaning\n#definition", encoding="utf-8")
+
+            result = scan_cards(options)
+            self.assertEqual(scan_cards(options).cards, result.cards)
+
+        expected = ["Term (A)", "Term (A #2)", "Term (B)"]
+        self.assertEqual([card.front for card in result.preview_cards], expected)
+        self.assertEqual(result.duplicate_resolutions, {"Term": tuple(expected[1:])})
+        tsv = io.StringIO()
+        write_tsv_to_handle(tsv, result.cards)
+        tsv.seek(0)
+        self.assertEqual([row[0] for row in csv.reader(tsv, delimiter="\t")], expected)
+        notes = build_anki_notes(options, result.cards)
+        self.assertEqual([note["fields"]["Front"] for note in notes], expected)
+        report = build_delivery_report(options, result, DeliveryResult())
+        self.assertIn("resolved as: Term (A #2), Term (B)", report or "")
+
+    def test_suffix_reserves_case_variants_and_other_groups_generated_fronts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            for name in (
+                "A) (B/Term.md",
+                "B/term (a).md",
+                "C/Term.md",
+                "D/Term (A).md",
+                "Term (A) (B #2).md",
+            ):
+                path = vault / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("meaning\n#definition", encoding="utf-8")
+
+            result = scan_cards(ExportOptions(vault, duplicate_handling="suffix"))
+
+        fronts = [card.front for card in result.cards]
+        self.assertEqual(len({front.casefold() for front in fronts}), 5)
+        self.assertIn("Term (A) (B)", fronts)
+        self.assertIn("Term (A) (B #2)", fronts)
+        self.assertIn("term (a) (B #3)", fronts)
 
     def test_scan_cards_can_error_on_duplicate_fronts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

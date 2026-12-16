@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 DEFAULT_GUI_SETTINGS_PATH = Path.home() / ".obsidian-to-anki-gui.json"
@@ -21,7 +25,6 @@ _SCALAR_SETTINGS = {
     "write_tsv": ("write_tsv_var", False),
     "tag": ("tag_var", DEFAULT_TARGET_TAG),
     "html_output": ("html_var", False),
-    "skip_empty": ("skip_empty_var", True),
     "italicize_quoted_text": ("quoted_italic_var", False),
     "flatten_note_links": ("flatten_note_links_var", DEFAULT_FLATTEN_NOTE_LINKS),
     "duplicate_handling": ("duplicate_handling_var", DEFAULT_DUPLICATE_HANDLING),
@@ -60,23 +63,53 @@ def sanitize_gui_settings(raw_settings: object) -> dict[str, object]:
     return sanitized
 
 
-def load_gui_settings(path: Path | None = None) -> dict[str, object]:
-    resolved_path = gui_settings_path(path)
-    if not resolved_path.exists():
-        return {}
+class DamagedSettingsError(OSError):
+    """Saving over damaged preferences requires an explicit recovery choice."""
+
+
+def _read_settings(path: Path) -> dict[str, object]:
     try:
-        raw_settings = json.loads(resolved_path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+        raw_settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError) as exc:
+        raise DamagedSettingsError(f"Invalid UTF-8 or JSON in {path}.") from exc
+    if not isinstance(raw_settings, dict):
+        raise DamagedSettingsError(f"Expected a settings object in {path}.")
     return sanitize_gui_settings(raw_settings)
 
 
-def save_gui_settings(settings: dict[str, object], path: Path | None = None) -> Path:
+def load_gui_settings(
+    path: Path | None = None, *, on_warning: Callable[[str], None] | None = None
+) -> dict[str, object]:
+    try:
+        return _read_settings(gui_settings_path(path))
+    except OSError as exc:
+        message = f"Could not load saved settings. {exc} Using defaults. The file was kept."
+        if on_warning is None:
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+        else:
+            on_warning(message)
+        return {}
+
+
+def save_gui_settings(
+    settings: dict[str, object], path: Path | None = None, *, replace_damaged: bool = False
+) -> Path:
     resolved_path = gui_settings_path(path)
-    resolved_path.write_text(
-        json.dumps(sanitize_gui_settings(settings), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    # Check again at save time, including damage that occurred while the GUI was open.
+    if not replace_damaged:
+        _read_settings(resolved_path)
+    fd, temporary = tempfile.mkstemp(prefix=resolved_path.name + ".", dir=resolved_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(sanitize_gui_settings(settings), stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, resolved_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     return resolved_path
 
 

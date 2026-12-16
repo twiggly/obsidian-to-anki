@@ -1,14 +1,12 @@
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest import mock
 
-from obsidian_to_anki.anki.connect_client import AnkiConnectError, is_duplicate_note_error
+from obsidian_to_anki.anki.connect_client import AnkiConnectError
 from obsidian_to_anki.anki.existing_notes import (
     ExistingAnkiNote,
-    build_existing_note_snapshot,
-    build_existing_note_update_plan,
 )
+from obsidian_to_anki.anki.planning import plan_changes, summarize
 from obsidian_to_anki.anki.sync_engine import (
     build_anki_notes,
     build_anki_preflight_result,
@@ -16,11 +14,10 @@ from obsidian_to_anki.anki.sync_engine import (
     sync_cards_to_anki,
 )
 from obsidian_to_anki.models import (
-    AnkiPreflightResult,
-    AnkiPreflightSummary,
     ExportOptions,
     NoteCard,
 )
+from tests.test_anki_tracking import SyncAnki
 
 
 def build_cards() -> list[NoteCard]:
@@ -45,7 +42,7 @@ def build_options(existing_notes: str = "skip") -> ExportOptions:
         vault_path=Path("/tmp/vault"),
         sync_to_anki=True,
         anki_connect_url="http://127.0.0.1:8765",
-        anki_deck="Lexicon",
+        anki_deck="Default",
         anki_note_type="Basic",
         anki_front_field="Front",
         anki_back_field="Back",
@@ -54,510 +51,274 @@ def build_options(existing_notes: str = "skip") -> ExportOptions:
 
 
 class AnkiSyncEngineTests(unittest.TestCase):
-    def sync_dependencies(self) -> dict:
-        return {
-            "validate_anki_target_fn": mock.Mock(),
-            "build_anki_notes_fn": mock.Mock(wraps=build_anki_notes),
-            "fetch_existing_notes_by_front_fn": mock.Mock(return_value={}),
-            "invoke_anki_connect_fn": mock.Mock(return_value=[True, True]),
-            "note_front_value_fn": lambda note, name: note["fields"][name],
-            "build_existing_note_update_plan_fn": build_existing_note_update_plan,
-            "apply_existing_note_updates_fn": mock.Mock(),
-            "add_notes_batch_fn": mock.Mock(return_value=[111, 222]),
-            "add_single_note_fn": mock.Mock(return_value=333),
-            "is_duplicate_note_error_fn": is_duplicate_note_error,
-            "build_existing_note_snapshot_fn": mock.Mock(wraps=build_existing_note_snapshot),
-        }
+    def setUp(self):
+        self.anki = SyncAnki()
+        self.responses = {}
+        self.calls = []
+        self.cards = build_cards()
+        self.options = build_options("update")
 
-    def assert_no_writes(self, dependencies: dict) -> None:
-        for name in ("apply_existing_note_updates_fn", "add_notes_batch_fn", "add_single_note_fn"):
-            dependencies[name].assert_not_called()
+    def invoke(self, url, action, params=None):
+        self.calls.append((action, params))
+        if action in self.responses:
+            response = self.responses[action]
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return self.anki(url, action, params)
 
-    def test_invalid_can_add_responses_stop_preflight_and_sync(self) -> None:
+    def sync(self, **kwargs):
+        return sync_cards_to_anki(
+            self.options, self.cards, invoke_anki_connect_fn=self.invoke, **kwargs
+        )
+
+    def preview(self):
+        return build_anki_preflight_result(
+            self.options, self.cards, invoke_anki_connect_fn=self.invoke
+        )
+
+    def assert_no_writes(self):
+        self.assertFalse({"multi", "addNote", "addNotes"} & {action for action, _ in self.calls})
+
+    def test_invalid_can_add_responses_stop_preflight_and_sync(self):
         for response in ([], [True], [True, False, True], [True, 1], [None, False], {}, None):
-            for operation in ("preflight", "sync"):
+            for operation in (self.sync, self.preview):
                 with self.subTest(response=response, operation=operation):
-                    dependencies = self.sync_dependencies()
-                    dependencies["invoke_anki_connect_fn"].return_value = response
+                    self.responses["canAddNotes"] = response
                     with self.assertRaisesRegex(AnkiConnectError, "'canAddNotes'"):
-                        if operation == "sync":
-                            sync_cards_to_anki(
-                                build_options("update"), build_cards(), **dependencies
-                            )
-                        else:
-                            build_anki_preflight_result(
-                                build_options("update"),
-                                build_cards(),
-                                **{
-                                    name: dependencies[name]
-                                    for name in (
-                                        "validate_anki_target_fn",
-                                        "build_anki_notes_fn",
-                                        "fetch_existing_notes_by_front_fn",
-                                        "invoke_anki_connect_fn",
-                                        "build_existing_note_update_plan_fn",
-                                    )
-                                },
-                            )
-                    self.assert_no_writes(dependencies)
+                        operation()
+                    self.assert_no_writes()
 
-    def test_invalid_cached_preflight_stops_before_any_requests(self) -> None:
-        options = build_options("update")
-        cards = build_cards()
-        notes = tuple(build_anki_notes(options, cards))
-        for cached_notes, flags, input_cards in (
-            (notes[:1], (True, False), cards),
-            (notes, (True,), cards),
-            (notes, (True, False, True), cards),
-            (notes, (True, 1), cards),
-            (notes, (True, None), cards),
-            (notes, (True, False), []),
+    def test_invalid_cached_preflight_stops_before_any_requests(self):
+        plan = self.preview()
+        self.calls.clear()
+        for cached in (
+            replace(plan, notes=plan.notes[:1]),
+            replace(plan, can_add=(True,)),
+            replace(plan, can_add=(True, False, True)),
+            replace(plan, can_add=(True, 1)),
+            replace(plan, can_add=(True, None)),
+            replace(plan, decisions=()),
         ):
-            with self.subTest(notes=len(cached_notes), flags=flags, cards=len(input_cards)):
-                dependencies = self.sync_dependencies()
-                cached = AnkiPreflightResult(
-                    summary=AnkiPreflightSummary(2, 0, 0, "Lexicon", "Basic"),
-                    notes=cached_notes,
-                    can_add=flags,
-                )
+            with self.subTest(cached=cached):
                 with self.assertRaisesRegex(AnkiConnectError, "Preview cards again"):
-                    sync_cards_to_anki(
-                        options, input_cards, preflight_result=cached, **dependencies
-                    )
-                self.assert_no_writes(dependencies)
-                for name in (
-                    "validate_anki_target_fn",
-                    "build_anki_notes_fn",
-                    "fetch_existing_notes_by_front_fn",
-                    "invoke_anki_connect_fn",
-                ):
-                    dependencies[name].assert_not_called()
+                    self.sync(preflight_result=cached)
+        self.cards.clear()
+        with self.assertRaisesRegex(AnkiConnectError, "Preview cards again"):
+            self.sync(preflight_result=plan)
+        self.assertEqual(self.calls, [])
 
-    def test_mixed_sync_preserves_request_order_and_fronts(self) -> None:
-        dependencies = self.sync_dependencies()
-        cards = [*build_cards(), replace(build_cards()[0], front="elsewhere")]
-        dependencies["invoke_anki_connect_fn"].return_value = [True, False, False]
-        dependencies["fetch_existing_notes_by_front_fn"].return_value = {
-            "colloquy": [ExistingAnkiNote(101, {"Front": "colloquy", "Back": "old"}, frozenset())]
-        }
-        dependencies["add_notes_batch_fn"].return_value = [111]
-        calls = mock.Mock()
-        for name in (
-            "validate_anki_target_fn",
-            "fetch_existing_notes_by_front_fn",
-            "invoke_anki_connect_fn",
-            "apply_existing_note_updates_fn",
-            "add_notes_batch_fn",
-        ):
-            calls.attach_mock(dependencies[name], name)
-
-        result = sync_cards_to_anki(build_options("update"), cards, **dependencies)
-
+    def test_mixed_sync_preserves_request_order_and_fronts(self):
+        self.anki.add(1, "colloquy", "old")
+        plan = self.preview()
+        self.assert_no_writes()
+        result = self.sync(preflight_result=plan)
+        writes = [(a, p) for a, p in self.calls if a in ("addNotes", "multi")]
+        self.assertEqual([a for a, _ in writes], ["multi", "addNotes"])
+        update, tags = writes[0][1]["actions"]
         self.assertEqual(
-            (result.added_count, result.updated_count, result.skipped_count), (1, 1, 1)
+            update["params"]["note"],
+            {"id": 1, "fields": {"Front": "colloquy", "Back": self.cards[1].back}},
         )
+        self.assertEqual(tags["params"], {"notes": [1], "tags": "lexicon"})
+        self.assertEqual(writes[1][1]["notes"], build_anki_notes(self.options, self.cards[:1]))
         self.assertEqual(result.updated_fronts, ("colloquy",))
-        self.assertEqual(result.skipped_fronts, ("elsewhere",))
-        self.assertEqual(
-            [call[0] for call in calls.mock_calls],
-            [
-                "validate_anki_target_fn",
-                "fetch_existing_notes_by_front_fn",
-                "invoke_anki_connect_fn",
-                "apply_existing_note_updates_fn",
-                "add_notes_batch_fn",
-            ],
-        )
-
-    def test_duplicate_fallback_can_update_a_note_added_in_same_batch(self) -> None:
-        dependencies = self.sync_dependencies()
-        card = build_cards()[0]
-        cards = [card, replace(card, back="revised definition")]
-        dependencies["add_notes_batch_fn"].return_value = [111, None]
-        dependencies["add_single_note_fn"].side_effect = AnkiConnectError(
-            "cannot create note because it is a duplicate"
-        )
-
-        result = sync_cards_to_anki(build_options("update"), cards, **dependencies)
-
-        self.assertEqual(
-            (result.added_count, result.updated_count, result.skipped_count), (1, 1, 0)
-        )
-        self.assertEqual(result.updated_fronts, (card.front,))
-        update = dependencies["apply_existing_note_updates_fn"].call_args.args[1][0]
-        self.assertEqual(update.note_id, 111)
-        self.assertEqual(update.fields_to_update["Back"], "revised definition")
-
-    def test_single_add_fallback_records_successful_snapshot(self) -> None:
-        dependencies = self.sync_dependencies()
-        dependencies["add_notes_batch_fn"].return_value = [None, 222]
-
-        result = sync_cards_to_anki(build_options("update"), build_cards(), **dependencies)
-
-        self.assertEqual(result.added_count, 2)
-        self.assertEqual(result.skipped_count, 0)
-        self.assertEqual(
-            [
-                call.args[0]
-                for call in dependencies["build_existing_note_snapshot_fn"].call_args_list
-            ],
-            [333, 222],
-        )
-
-    def test_non_duplicate_write_errors_propagate(self) -> None:
-        for failing_step in ("batch", "single", "update"):
-            with self.subTest(failing_step=failing_step):
-                dependencies = self.sync_dependencies()
-                failure = AnkiConnectError("Deck unavailable", raw_error="deck not found")
-                if failing_step == "batch":
-                    dependencies["add_notes_batch_fn"].side_effect = failure
-                elif failing_step == "single":
-                    dependencies["add_notes_batch_fn"].return_value = [None, 222]
-                    dependencies["add_single_note_fn"].side_effect = failure
-                else:
-                    dependencies["invoke_anki_connect_fn"].return_value = [False, False]
-                    dependencies["fetch_existing_notes_by_front_fn"].return_value = {
-                        "colloquy": [
-                            ExistingAnkiNote(101, {"Front": "colloquy", "Back": "old"}, frozenset())
-                        ]
-                    }
-                    dependencies["apply_existing_note_updates_fn"].side_effect = failure
-
-                with self.assertRaises(AnkiConnectError) as raised:
-                    sync_cards_to_anki(build_options("update"), build_cards(), **dependencies)
-                self.assertIs(raised.exception, failure)
-                if failing_step == "batch":
-                    dependencies["add_single_note_fn"].assert_not_called()
-                if failing_step == "update":
-                    dependencies["add_notes_batch_fn"].assert_not_called()
-
-    def test_empty_sync_performs_no_work(self) -> None:
-        dependencies = self.sync_dependencies()
-        result = sync_cards_to_anki(build_options(), [], **dependencies)
-        self.assertEqual(
-            (result.added_count, result.updated_count, result.skipped_count), (0, 0, 0)
-        )
-        self.assert_no_writes(dependencies)
-        dependencies["validate_anki_target_fn"].assert_not_called()
-
-    def test_build_anki_preflight_summary_counts_new_and_skipped_notes(self) -> None:
-        summary = build_anki_preflight_summary(
-            build_options(),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: {},
-            invoke_anki_connect_fn=lambda url, action, params=None: [True, False],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-        )
-
-        self.assertEqual(summary.new_count, 1)
-        self.assertEqual(summary.update_count, 0)
-        self.assertEqual(summary.skip_count, 1)
-        self.assertEqual(summary.deck_name, "Lexicon")
-
-    def test_build_anki_preflight_summary_counts_updates_when_enabled(self) -> None:
-        existing_notes_by_front = {
-            "colloquy": [
-                ExistingAnkiNote(
-                    note_id=101,
-                    fields={"Front": "colloquy", "Back": "old"},
-                    tags=frozenset(),
-                )
-            ]
-        }
-
-        summary = build_anki_preflight_summary(
-            build_options(existing_notes="update"),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: existing_notes_by_front,
-            invoke_anki_connect_fn=lambda url, action, params=None: [True, False],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-        )
-
-        self.assertEqual(summary.new_count, 1)
-        self.assertEqual(summary.update_count, 1)
-        self.assertEqual(summary.skip_count, 0)
-
-    def test_build_anki_preflight_result_captures_notes_and_can_add_results(self) -> None:
-        result = build_anki_preflight_result(
-            build_options(),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: {},
-            invoke_anki_connect_fn=lambda url, action, params=None: [True, False],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-        )
-
-        self.assertEqual(result.summary.new_count, 1)
-        self.assertEqual(result.summary.skip_count, 1)
-        self.assertEqual(result.can_add, (True, False))
-        self.assertEqual(result.notes[0]["fields"]["Front"], "confab")
-
-    def test_sync_cards_to_anki_skips_existing_notes(self) -> None:
-        invoke = mock.Mock(return_value=[True, False])
-        add_notes_batch = mock.Mock(return_value=[123456789])
-        add_single = mock.Mock()
-
-        result = sync_cards_to_anki(
-            build_options(),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: {},
-            invoke_anki_connect_fn=invoke,
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=mock.Mock(),
-            add_notes_batch_fn=add_notes_batch,
-            add_single_note_fn=add_single,
-            is_duplicate_note_error_fn=lambda error_value: False,
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-        )
-
         self.assertEqual(result.added_count, 1)
-        self.assertEqual(result.skipped_count, 1)
-        self.assertEqual(result.deck_name, "Lexicon")
-        self.assertEqual(result.note_type, "Basic")
-        can_add_notes = invoke.call_args.args[2]["notes"]
-        self.assertEqual(can_add_notes[0]["fields"]["Front"], "confab")
-        self.assertEqual(can_add_notes[1]["tags"], ["definition", "lexicon"])
-        notes = add_notes_batch.call_args.args[1]
-        self.assertEqual(notes[0]["fields"]["Front"], "confab")
-        add_single.assert_not_called()
+        self.assertEqual((plan.summary.new_count, plan.summary.update_count), (1, 1))
 
-    def test_sync_cards_to_anki_returns_zero_when_every_note_already_exists(self) -> None:
-        result = sync_cards_to_anki(
-            build_options(),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: {},
-            invoke_anki_connect_fn=lambda url, action, params=None: [False, False],
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=mock.Mock(),
-            add_notes_batch_fn=mock.Mock(),
-            add_single_note_fn=mock.Mock(),
-            is_duplicate_note_error_fn=lambda error_value: False,
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-        )
+    def test_duplicate_front_cannot_overwrite_a_note_added_in_same_batch(self):
+        for front in ("confab", "CONFAB"):
+            self.cards[1] = replace(self.cards[1], front=front)
+            with self.assertRaisesRegex(AnkiConnectError, "Duplicate front"):
+                self.sync()
+            self.assert_no_writes()
 
-        self.assertEqual(result.added_count, 0)
-        self.assertEqual(result.skipped_count, 2)
-
-    def test_sync_cards_to_anki_treats_add_note_duplicate_errors_as_skips(self) -> None:
-        duplicate_error = AnkiConnectError(
-            "cannot create note because it is a duplicate",
-            raw_error="cannot create note because it is a duplicate",
-        )
-
-        result = sync_cards_to_anki(
-            build_options(),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: {},
-            invoke_anki_connect_fn=lambda url, action, params=None: [True, True],
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=mock.Mock(),
-            add_notes_batch_fn=mock.Mock(return_value=[111, None]),
-            add_single_note_fn=mock.Mock(side_effect=duplicate_error),
-            is_duplicate_note_error_fn=lambda error_value: (
-                "cannot create note because it is a duplicate" in str(error_value).casefold()
-            ),
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-        )
-
-        self.assertEqual(result.added_count, 1)
-        self.assertEqual(result.skipped_count, 1)
-
-    def test_sync_cards_to_anki_treats_batch_duplicate_error_lists_as_skips(self) -> None:
-        batch_duplicate_error = AnkiConnectError(
-            "cannot create note because it is a duplicate; cannot create note because it is a duplicate",
-            raw_error=[
-                "cannot create note because it is a duplicate",
-                "cannot create note because it is a duplicate",
-            ],
-        )
-        single_duplicate_error = AnkiConnectError(
-            "cannot create note because it is a duplicate",
-            raw_error="cannot create note because it is a duplicate",
-        )
-
-        result = sync_cards_to_anki(
-            build_options(),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: {},
-            invoke_anki_connect_fn=lambda url, action, params=None: [True, True],
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=mock.Mock(),
-            add_notes_batch_fn=mock.Mock(side_effect=batch_duplicate_error),
-            add_single_note_fn=mock.Mock(
-                side_effect=[single_duplicate_error, single_duplicate_error]
-            ),
-            is_duplicate_note_error_fn=lambda error_value: (
-                (
-                    isinstance(error_value, list)
-                    and error_value
-                    and all(
-                        "cannot create note because it is a duplicate" in str(item).casefold()
-                        for item in error_value
-                    )
-                )
-                or "cannot create note because it is a duplicate" in str(error_value).casefold()
-            ),
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-        )
-
-        self.assertEqual(result.added_count, 0)
-        self.assertEqual(result.skipped_count, 2)
-
-    def test_sync_cards_to_anki_can_update_existing_notes(self) -> None:
-        existing_notes_by_front = {
-            "colloquy": [
-                ExistingAnkiNote(
-                    note_id=101,
-                    fields={"Front": "colloquy", "Back": "old"},
-                    tags=frozenset(),
-                )
-            ]
-        }
-        apply_updates = mock.Mock()
-
-        result = sync_cards_to_anki(
-            build_options(existing_notes="update"),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: existing_notes_by_front,
-            invoke_anki_connect_fn=lambda url, action, params=None: [True, False],
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=apply_updates,
-            add_notes_batch_fn=mock.Mock(return_value=[222]),
-            add_single_note_fn=mock.Mock(),
-            is_duplicate_note_error_fn=lambda error_value: False,
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-        )
-
-        self.assertEqual(result.added_count, 1)
-        self.assertEqual(result.updated_count, 1)
-        self.assertEqual(result.skipped_count, 0)
-        self.assertEqual(result.updated_fronts, ("colloquy",))
-        applied_updates = apply_updates.call_args.args[1]
-        self.assertEqual(applied_updates[0].note_id, 101)
-        self.assertEqual(applied_updates[0].front_value, "colloquy")
-
-    def test_sync_cards_to_anki_reuses_preflight_result(self) -> None:
-        options = build_options(existing_notes="update")
-        existing_notes_by_front = {
-            "colloquy": (
-                ExistingAnkiNote(
-                    note_id=101,
-                    fields={"Front": "colloquy", "Back": "old"},
-                    tags=frozenset(),
-                ),
+    def test_repeated_update_target_stops_before_the_first_write(self):
+        same = ExistingAnkiNote(1, {"Back": "old"}, frozenset())
+        with self.assertRaisesRegex(AnkiConnectError, "targeted by both"):
+            plan_changes(
+                self.options, self.cards, (False, False), {c.front: (same,) for c in self.cards}, {}
             )
-        }
-        preflight_result = AnkiPreflightResult(
-            summary=build_anki_preflight_summary(
-                options,
-                build_cards(),
-                validate_anki_target_fn=lambda options: None,
-                build_anki_notes_fn=build_anki_notes,
-                fetch_existing_notes_by_front_fn=lambda options: {
-                    front: list(notes) for front, notes in existing_notes_by_front.items()
-                },
-                invoke_anki_connect_fn=lambda url, action, params=None: [True, False],
-                build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            ),
-            notes=tuple(build_anki_notes(options, build_cards())),
-            can_add=(True, False),
-            existing_notes_by_front=existing_notes_by_front,
+
+    def test_late_duplicate_is_never_promoted_to_an_update(self):
+        self.responses["addNotes"] = [111, None]
+        self.responses["addNote"] = AnkiConnectError("cannot create note because it is a duplicate")
+        result = self.sync()
+        self.assertEqual((result.added_count, result.rejected_fronts), (1, ("colloquy",)))
+        self.assertNotIn("multi", [a for a, _ in self.calls])
+
+    def test_single_add_fallback_records_successful_snapshot(self):
+        self.responses.update(addNotes=[None, 222], addNote=333)
+        receipts = []
+        result = self.sync(receipts=receipts)
+        self.assertEqual(result.added_count, 2)
+        self.assertEqual([item.note_id for item in receipts], [222, 333])
+        self.assertEqual(receipts[1].source_path, self.cards[0].source_path)
+        self.assertEqual(dict(receipts[1].fields), {"Front": "confab", "Back": self.cards[0].back})
+
+    def test_non_duplicate_write_errors_propagate(self):
+        for action in ("addNotes", "addNote", "multi"):
+            with self.subTest(action=action):
+                self.calls.clear()
+                failure = AnkiConnectError("Deck unavailable", raw_error="deck not found")
+                self.responses = {action: failure}
+                if action == "addNote":
+                    self.responses["addNotes"] = [None, 222]
+                if action == "multi":
+                    self.anki.add(1, "colloquy", "old")
+                with self.assertRaisesRegex(AnkiConnectError, "Deck unavailable") as raised:
+                    self.sync()
+                cause = raised.exception
+                while cause.__cause__ is not None:
+                    cause = cause.__cause__
+                self.assertIs(cause, failure)
+                if action != "addNote":
+                    self.assertNotIn("addNote", [a for a, _ in self.calls])
+                if action == "multi":
+                    self.assertNotIn("addNotes", [a for a, _ in self.calls])
+
+    def test_empty_sync_performs_no_work(self):
+        self.cards.clear()
+        result = self.sync()
+        self.assertEqual(
+            (result.added_count, result.skipped_count, result.updated_count), (0, 0, 0)
+        )
+        self.assertEqual(self.calls, [])
+
+    def test_build_anki_preflight_summary_counts_new_and_rejected_notes(self):
+        self.responses["canAddNotes"] = [True, False]
+        summary = build_anki_preflight_summary(
+            self.options, self.cards, invoke_anki_connect_fn=self.invoke
+        )
+        self.assertEqual((summary.new_count, summary.rejected_count, summary.skip_count), (1, 1, 0))
+        self.assert_no_writes()
+
+    def test_build_anki_preflight_result_captures_notes_and_can_add_results(self):
+        self.anki.add(1, "confab", "old")
+        result = self.preview()
+        self.assertEqual(result.notes[0]["fields"]["Front"], "confab")
+        self.assertEqual(result.can_add, (False, True))
+        self.assertEqual(result.existing_notes_by_front["confab"][0].note_id, 1)
+        self.assertEqual(result.decisions[0].note_id, 1)
+        self.assertEqual(dict(result.decisions[0].prior_fields)["Back"], "old")
+        self.assertEqual(result.decisions[0].source, self.cards[0].source_path)
+        self.assert_no_writes()
+
+    def test_sync_cards_to_anki_skips_existing_notes(self):
+        self.options = build_options("skip")
+        self.anki.add(1, "confab", "old")
+        plan = self.preview()
+        result = self.sync(preflight_result=plan)
+        self.assertEqual(
+            (plan.summary.skip_count, result.skipped_count, result.added_count), (1, 1, 1)
+        )
+        self.assertEqual(result.skipped_fronts, ("confab",))
+        self.assertEqual(plan.decisions[0].note_id, 1)
+        self.assertEqual(dict(plan.decisions[0].prior_fields)["Back"], "old")
+        self.assertEqual(self.anki.notes[1]["fields"]["Back"]["value"], "old")
+
+    def test_sync_cards_to_anki_returns_zero_when_every_note_already_exists(self):
+        self.options = build_options("skip")
+        for i, card in enumerate(self.cards, 1):
+            self.anki.add(i, card.front, card.back)
+        result = self.sync()
+        self.assertEqual((result.added_count, result.skipped_count), (0, 2))
+        self.assert_no_writes()
+
+    def test_sync_cards_to_anki_treats_batch_duplicate_error_lists_as_rejections(self):
+        message = "cannot create note because it is a duplicate"
+        self.responses.update(
+            addNotes=AnkiConnectError(message, raw_error=[message, message]),
+            addNote=AnkiConnectError(message, raw_error=message),
+        )
+        result = self.sync()
+        self.assertEqual((result.added_count, result.rejected_count), (0, 2))
+        self.assertEqual([a for a, _ in self.calls].count("addNote"), 2)
+
+    def test_sync_cards_to_anki_reuses_only_a_verified_preflight_result(self):
+        cached = self.preview()
+        self.calls.clear()
+        result = self.sync(preflight_result=cached)
+        actions = [a for a, _ in self.calls]
+        for action in ("findNotes", "canAddNotes", "modelFieldNames"):
+            self.assertLess(actions.index(action), actions.index("addNotes"))
+        self.assertEqual(result.added_count, 2)
+
+    def test_sync_cards_to_anki_skips_noop_updates_for_unchanged_notes(self):
+        for i, card in enumerate(self.cards, 1):
+            self.anki.add(i, card.front, card.back)
+            self.anki.notes[i]["tags"] = list(card.tags)
+        plan = self.preview()
+        result = self.sync(preflight_result=plan)
+        self.assertEqual((plan.summary.unchanged_count, result.unchanged_count), (2, 2))
+        self.assertEqual(result.updated_count, 0)
+        self.assert_no_writes()
+
+    def test_counts_agree_with_plan_and_execution_for_each_action(self):
+        first, second = self.cards
+        self.cards.extend(
+            replace(first, front=front, source_path=Path(front))
+            for front in ("same", "new", "blocked")
+        )
+        for i, card in enumerate(self.cards[:3], 1):
+            self.anki.add(i, card.front, card.back if i > 1 else "old")
+        self.responses["canAddNotes"] = [False, False, False, True, False]
+        plan = self.preview()
+        self.assertEqual(
+            [item.action for item in plan.decisions],
+            ["update", "tags", "unchanged", "add", "rejected"],
+        )
+        self.assertEqual(plan.decisions[1].tags_to_add, "lexicon")
+        self.assertEqual(plan.summary, summarize(self.options, plan.decisions))
+        result = self.sync(preflight_result=plan)
+        for preview, actual in (
+            ("update", "updated"),
+            ("tag_only", "tag_only"),
+            ("unchanged", "unchanged"),
+            ("new", "added"),
+            ("rejected", "rejected"),
+            ("skip", "skipped"),
+        ):
+            self.assertEqual(
+                getattr(plan.summary, preview + "_count"), getattr(result, actual + "_count")
+            )
+        self.assertEqual(result.tag_only_fronts, (second.front,))
+        self.assertEqual(result.rejected_fronts, ("blocked",))
+        conflicts = plan_changes(
+            self.options, self.cards, plan.can_add, plan.existing_notes_by_front, {1: "protected"}
+        )
+        self.assertEqual(conflicts[0].action, "conflict")
+        summary = summarize(self.options, conflicts)
+        self.assertEqual(
+            (summary.skip_count, summary.update_count, summary.warnings), (1, 0, ("protected",))
         )
 
-        validate_target = mock.Mock()
-        fetch_existing_notes = mock.Mock()
-        invoke = mock.Mock()
-        apply_updates = mock.Mock()
+    def test_transport_mutation_cannot_change_subsequent_writes(self):
+        def mutate(url, action, params=None):
+            if action == "canAddNotes":
+                params["notes"][0]["fields"]["Back"] = "modified"
+                params["notes"][0]["tags"].append("extra")
+                return [True, True]
+            return self.invoke(url, action, params)
 
-        result = sync_cards_to_anki(
-            options,
-            build_cards(),
-            validate_anki_target_fn=validate_target,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=fetch_existing_notes,
-            invoke_anki_connect_fn=invoke,
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=apply_updates,
-            add_notes_batch_fn=mock.Mock(return_value=[222]),
-            add_single_note_fn=mock.Mock(),
-            is_duplicate_note_error_fn=lambda error_value: False,
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-            preflight_result=preflight_result,
-        )
+        sync_cards_to_anki(self.options, self.cards, invoke_anki_connect_fn=mutate)
+        self.assertEqual(self.anki.notes[101]["fields"]["Back"]["value"], self.cards[0].back)
+        self.assertEqual(self.anki.notes[101]["tags"], ["definition"])
 
-        self.assertEqual(result.added_count, 1)
-        self.assertEqual(result.updated_count, 1)
-        self.assertEqual(result.timing.validation_seconds, 0.0)
-        self.assertEqual(result.timing.existing_lookup_seconds, 0.0)
-        self.assertEqual(result.timing.can_add_seconds, 0.0)
-        validate_target.assert_not_called()
-        fetch_existing_notes.assert_not_called()
-        invoke.assert_not_called()
-
-    def test_sync_cards_to_anki_skips_noop_updates_for_unchanged_notes(self) -> None:
-        existing_notes_by_front = {
-            "confab": [
-                ExistingAnkiNote(
-                    note_id=101,
-                    fields={
-                        "Front": "confab",
-                        "Back": "noun\nan informal private conversation",
-                    },
-                    tags=frozenset({"definition"}),
-                )
-            ],
-            "colloquy": [
-                ExistingAnkiNote(
-                    note_id=102,
-                    fields={"Front": "colloquy", "Back": "noun\na conversation"},
-                    tags=frozenset({"definition", "lexicon"}),
-                )
-            ],
-        }
-        apply_updates = mock.Mock()
-
-        result = sync_cards_to_anki(
-            build_options(existing_notes="update"),
-            build_cards(),
-            validate_anki_target_fn=lambda options: None,
-            build_anki_notes_fn=build_anki_notes,
-            fetch_existing_notes_by_front_fn=lambda options: existing_notes_by_front,
-            invoke_anki_connect_fn=lambda url, action, params=None: [False, False],
-            note_front_value_fn=lambda note, front_field_name: note["fields"][front_field_name],
-            build_existing_note_update_plan_fn=build_existing_note_update_plan,
-            apply_existing_note_updates_fn=apply_updates,
-            add_notes_batch_fn=mock.Mock(),
-            add_single_note_fn=mock.Mock(),
-            is_duplicate_note_error_fn=lambda error_value: False,
-            build_existing_note_snapshot_fn=build_existing_note_snapshot,
-        )
-
-        self.assertEqual(result.added_count, 0)
-        self.assertEqual(result.updated_count, 2)
-        self.assertEqual(result.skipped_count, 0)
-        self.assertEqual(len(apply_updates.call_args.args[1]), 2)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_snapshot_copies_input_containers_and_preserves_json_builder(self):
+        tags = ["definition"]
+        card = replace(self.cards[0], tags=tags)
+        fields = {"Front": card.front}
+        note = ExistingAnkiNote(1, fields, frozenset())
+        raw = build_anki_notes(self.options, [card])
+        candidates = {card.front: [note]}
+        plan = replace(self.preview(), notes=raw, existing_notes_by_front=candidates)
+        tags.clear()
+        fields.clear()
+        candidates[card.front].clear()
+        raw[0]["tags"].clear()
+        raw[0]["fields"].clear()
+        self.assertEqual(card.tags, ("definition",))
+        self.assertEqual(plan.notes[0]["tags"], ("definition",))
+        self.assertEqual(plan.notes[0]["fields"]["Front"], "confab")
+        self.assertEqual(plan.existing_notes_by_front["confab"][0].fields["Front"], "confab")

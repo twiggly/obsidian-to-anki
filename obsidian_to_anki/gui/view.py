@@ -4,6 +4,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common import validate_vault_path
+from ..models import ExportError
 from .sections import (
     build_actions_section,
     build_anki_section,
@@ -17,6 +19,8 @@ if TYPE_CHECKING:
     import tkinter as tk
     import tkinter.font as tkfont
     from tkinter import filedialog, messagebox, ttk
+
+    from .app import ExporterApp
 else:
     try:
         import tkinter as tk
@@ -56,7 +60,7 @@ def remove_folder_filters(
     return remove_selected_values(existing_filters, selected_indexes)
 
 
-def build_main_window(app: object) -> None:
+def build_main_window(app: ExporterApp) -> None:
     if tk is None or ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")
 
@@ -162,16 +166,11 @@ def set_anki_field_choices(
     selected_front: str,
     selected_back: str,
 ) -> tuple[str, str]:
-    front_value = set_combobox_choices(front_combobox, choices, selected_front)
-
-    if selected_back in choices:
+    front_value = set_combobox_choices(front_combobox, choices, selected_front if choices else "")
+    if selected_back in choices and selected_back != front_value:
         back_value = selected_back
-    elif len(choices) > 1:
-        back_value = next((choice for choice in choices if choice != front_value), choices[1])
-    elif choices:
-        back_value = choices[0]
     else:
-        back_value = selected_back
+        back_value = next((choice for choice in choices if choice != front_value), "")
 
     back_combobox.configure(values=tuple(choices))
     back_combobox.set(back_value)
@@ -211,9 +210,10 @@ def add_folder_filter_from_dialog(
         messagebox.showerror("Missing vault", "Choose an Obsidian vault folder first.")
         return None
 
-    vault_path = Path(vault_value).expanduser().resolve()
-    if not vault_path.exists() or not vault_path.is_dir():
-        messagebox.showerror("Invalid vault", "The selected vault folder does not exist.")
+    try:
+        vault_path = validate_vault_path(Path(vault_value))
+    except ExportError as exc:
+        messagebox.showerror("Invalid vault", str(exc))
         return None
 
     selected_folder = filedialog.askdirectory(
@@ -222,9 +222,12 @@ def add_folder_filter_from_dialog(
     if not selected_folder:
         return None
 
-    selected_path = Path(selected_folder).expanduser().resolve()
     try:
+        selected_path = validate_vault_path(Path(selected_folder))
         relative = selected_path.relative_to(vault_path).as_posix()
+    except ExportError as exc:
+        messagebox.showerror("Invalid folder", str(exc))
+        return None
     except ValueError:
         messagebox.showerror("Invalid folder", "Choose a folder inside the selected vault.")
         return None

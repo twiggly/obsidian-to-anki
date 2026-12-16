@@ -40,7 +40,6 @@ class GuiStateTests(unittest.TestCase):
             "tag": "",
             "tags": [],
             "html_output": False,
-            "skip_empty": True,
             "italicize_quoted_text": False,
             "flatten_note_links": False,
             "duplicate_handling": "error",
@@ -142,7 +141,6 @@ class GuiStateTests(unittest.TestCase):
             for key, (_, default) in settings._SCALAR_SETTINGS.items()
         }
         saved.update(
-            skip_empty=True,
             duplicate_handling="skip",
             tags=["definition", "lexicon"],
             include_folders=["Study", "Drafts"],
@@ -150,6 +148,30 @@ class GuiStateTests(unittest.TestCase):
         state.apply_saved_settings(app, saved, default_duplicate_handling="error")
         self.assertEqual(app.collect_settings(), saved)
         self.assertEqual(app.duplicate_handling_display_var.get(), "Keep first")
+
+    def test_invalid_saved_fields_prevent_preflight_but_allow_tsv_only(self) -> None:
+        for front, back in (("Text", ""), ("Text", "  Text "), ("Text", "Text")):
+            with self.subTest(front=front, back=back):
+                app = build_settings_controller()
+                saved = {
+                    "vault": ".",
+                    "tags": ["definition"],
+                    "sync_to_anki": True,
+                    "write_tsv": True,
+                    "anki_front_field": front,
+                    "anki_back_field": back,
+                }
+                state.apply_saved_settings(app, saved, default_duplicate_handling="error")
+                with (
+                    mock.patch.object(gui, "messagebox") as dialogs,
+                    mock.patch.object(gui, "start_preview_scan") as preview,
+                ):
+                    app.start_preview()
+                    preview.assert_not_called()
+                    dialogs.showerror.assert_called_once()
+                    self.assertIn("fields", dialogs.showerror.call_args.args[1])
+                app.sync_to_anki_var.set(False)
+                self.assertIsNotNone(app.build_options_from_form())
 
     def test_saved_special_values_keep_the_existing_normalization_rules(self) -> None:
         app = build_settings_controller()
@@ -168,7 +190,7 @@ class GuiStateTests(unittest.TestCase):
         self.assertEqual(app.folder_filters, ["Study"])
         self.assertEqual(app.tag_var.get(), "pending")
         self.assertEqual(app.duplicate_handling_var.get(), "suffix")
-        self.assertTrue(app.skip_empty_var.get())
+        self.assertNotIn("skip_empty", app.collect_settings())
         state.apply_saved_settings(
             app,
             {"tags": [" "], "duplicate_handling": "invalid"},

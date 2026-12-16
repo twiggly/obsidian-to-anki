@@ -3,6 +3,8 @@ from contextlib import ExitStack
 from unittest import mock
 
 from obsidian_to_anki.gui import app as gui
+from obsidian_to_anki.gui import missing_notes
+from obsidian_to_anki.gui.refresh import RefreshRequest
 from obsidian_to_anki.models import AnkiCatalog, AnkiFieldCatalog
 from tests.test_gui_controller import build_controller
 
@@ -54,14 +56,14 @@ class GuiRefreshTests(unittest.TestCase):
             app.anki_note_type_combobox.values,
             app.anki_front_field_combobox.values,
             app.anki_back_field_combobox.values,
-            app._last_loaded_anki_url,
-            app._last_loaded_anki_note_type,
-            app._pending_anki_catalog_url,
-            app._pending_anki_field_key,
-            app._anki_catalog_loading,
-            app._anki_connection_check_loading,
-            app._anki_field_loading,
-            dict(app._anki_refresh_requests),
+            app.anki.catalog.loaded,
+            app.anki.fields.loaded,
+            app.anki.catalog.pending,
+            app.anki.fields.pending,
+            app.anki.catalog.loading,
+            app.anki.connection.loading,
+            app.anki.fields.loading,
+            app.anki.connection.pending,
             list(app.log.mock_calls),
             list(self.dialogs.mock_calls),
             {kind: list(starter.mock_calls) for kind, starter in self.starters.items()},
@@ -79,7 +81,16 @@ class GuiRefreshTests(unittest.TestCase):
                 self.complete(kind, callbacks, "error")
                 self.assertEqual(self.snapshot(), before)
                 self.assertEqual(self.app.anki_connection_var.get(), "Sync off")
-                self.assertEqual(self.app._anki_refresh_requests, {})
+                self.assertFalse(
+                    any(
+                        slot.loading
+                        for slot in (
+                            self.app.anki.catalog,
+                            self.app.anki.fields,
+                            self.app.anki.connection,
+                        )
+                    )
+                )
 
     def test_reenabling_sync_does_not_revive_old_requests(self) -> None:
         for kind in self.starters:
@@ -97,7 +108,7 @@ class GuiRefreshTests(unittest.TestCase):
                 self.complete(kind, old)
                 self.complete(kind, old, "error")
                 self.assertEqual(self.snapshot(), before)
-                self.assertTrue(self.app._anki_catalog_loading)
+                self.assertTrue(self.app.anki.catalog.loading)
                 self.complete("catalog", catalog)
                 self.assertEqual(self.app.anki_connection_var.get(), "Connected")
                 self.assertIn("Latest", self.app.anki_deck_combobox.values)
@@ -123,8 +134,8 @@ class GuiRefreshTests(unittest.TestCase):
             self.complete(kind, callbacks, "error")
             self.assertEqual(self.snapshot(), before)
         self.complete("catalog", latest_catalog)
-        self.assertEqual(self.app._last_loaded_anki_url, "http://127.0.0.1:8765")
-        self.assertFalse(self.app._anki_catalog_loading)
+        self.assertEqual(self.app.anki.catalog.loaded, RefreshRequest("http://127.0.0.1:8765"))
+        self.assertFalse(self.app.anki.catalog.loading)
         self.assertIn("Latest", self.app.anki_deck_combobox.values)
 
     def test_note_type_changes_only_replace_field_requests(self) -> None:
@@ -141,10 +152,12 @@ class GuiRefreshTests(unittest.TestCase):
             self.complete("fields", callbacks)
             self.complete("fields", callbacks, "error")
             self.assertEqual(self.snapshot(), before)
-        self.assertTrue(self.app._anki_catalog_loading)
+        self.assertTrue(self.app.anki.catalog.loading)
         self.complete("fields", latest)
-        self.assertFalse(self.app._anki_field_loading)
-        self.assertEqual(self.app._last_loaded_anki_note_type, "Basic")
+        self.assertFalse(self.app.anki.fields.loading)
+        self.assertEqual(
+            self.app.anki.fields.loaded, RefreshRequest("http://127.0.0.1:8765", "Basic")
+        )
         self.assertEqual(self.app.anki_front_field_combobox.values, ("Front", "Back"))
         self.complete("catalog", catalog)
         self.assertEqual(self.app.anki_connection_var.get(), "Connected")
@@ -156,10 +169,10 @@ class GuiRefreshTests(unittest.TestCase):
         before = self.snapshot()
         self.complete("fields", old)
         self.assertEqual(self.snapshot(), before)
-        self.assertFalse(self.app._anki_field_loading)
+        self.assertFalse(self.app.anki.fields.loading)
         self.app.anki_note_type_var.set("New type")
         self.app.on_anki_note_type_change()
-        self.assertTrue(self.app._anki_field_loading)
+        self.assertTrue(self.app.anki.fields.loading)
         self.assertEqual(self.starters["fields"].call_args.args[2], "New type")
 
     def test_reset_and_close_invalidate_pending_completions(self) -> None:
@@ -175,7 +188,16 @@ class GuiRefreshTests(unittest.TestCase):
                     self.complete(kind, pending)
                     self.complete(kind, pending, "error")
                     self.assertEqual(self.snapshot(), before)
-                self.assertEqual(self.app._anki_refresh_requests, {})
+                self.assertFalse(
+                    any(
+                        slot.loading
+                        for slot in (
+                            self.app.anki.catalog,
+                            self.app.anki.fields,
+                            self.app.anki.connection,
+                        )
+                    )
+                )
         self.assertTrue(self.app.root.destroyed)
 
     def test_catalog_supersedes_connection_probe(self) -> None:
@@ -188,7 +210,33 @@ class GuiRefreshTests(unittest.TestCase):
                 self.complete("connection", old)
                 self.complete("connection", old, "error")
                 self.assertEqual(self.snapshot(), before)
-                self.assertFalse(self.app._anki_connection_check_loading)
+                self.assertFalse(self.app.anki.connection.loading)
+
+    def test_opening_review_discards_refreshes_even_if_the_dialog_has_since_closed(self):
+        for kind in ("catalog", "fields", "connection"):
+            for outcome in ("success", "error"):
+                with self.subTest(kind=kind, outcome=outcome):
+                    self.app = build_controller()
+                    self.app.vault_var.set(".")
+                    self.app.sync_to_anki_var.set(True)
+                    callbacks = self.start_request(kind)
+                    self.app.anki_connection_var.set("Connected")
+                    with mock.patch.object(missing_notes, "MissingNotesDialog"):
+                        missing_notes.open_missing_notes(self.app)
+                    self.assertFalse(
+                        any(
+                            slot.loading
+                            for slot in (
+                                self.app.anki.catalog,
+                                self.app.anki.fields,
+                                self.app.anki.connection,
+                            )
+                        )
+                    )
+                    self.app._missing_review_dialog = None
+                    before = self.snapshot()
+                    self.complete(kind, callbacks, outcome)
+                    self.assertEqual(self.snapshot(), before)
 
     def test_current_connection_failure_discards_inflight_fields(self) -> None:
         fields = self.start_request("fields")
@@ -232,9 +280,9 @@ class GuiRefreshTests(unittest.TestCase):
         self.assertEqual(self.app.anki_front_field_combobox.values, ())
         self.assertEqual(self.app.status_var.get(), previous_status)
         self.assertEqual(self.app.log.mock_calls, previous_log)
-        self.assertFalse(self.app._anki_field_loading)
+        self.assertFalse(self.app.anki.fields.loading)
         self.app.on_anki_note_type_change()
-        self.assertTrue(self.app._anki_field_loading)
+        self.assertTrue(self.app.anki.fields.loading)
 
     def test_busy_disabled_and_closed_apps_do_not_start_requests(self) -> None:
         for attribute in ("is_busy", "_closing", "sync_to_anki_var"):
@@ -255,7 +303,7 @@ class GuiRefreshTests(unittest.TestCase):
         self.app.refresh_anki_catalog(show_error_dialog=True, quiet=True)
         pending = self.starters["catalog"].call_args.args[-2:]
         self.complete("catalog", pending, "error")
-        self.assertFalse(self.app._anki_catalog_loading)
+        self.assertFalse(self.app.anki.catalog.loading)
         self.assertEqual(self.app.anki_connection_var.get(), "Connection failed")
         self.assertEqual(self.app.status_var.get(), "Previous status")
         self.app.log.assert_not_called()
@@ -268,10 +316,10 @@ class GuiRefreshTests(unittest.TestCase):
         before = self.snapshot()
         self.complete("catalog", old)
         self.assertEqual(self.snapshot(), before)
-        self.assertFalse(self.app._anki_catalog_loading)
+        self.assertFalse(self.app.anki.catalog.loading)
         self.app.anki_connect_url_var.set("http://localhost:8766")
         self.app.on_anki_connect_url_change()
-        self.assertTrue(self.app._anki_catalog_loading)
+        self.assertTrue(self.app.anki.catalog.loading)
 
     def test_unexpected_url_validation_errors_propagate(self) -> None:
         with mock.patch.object(gui, "normalize_anki_connect_url", side_effect=RuntimeError("bug")):
@@ -288,6 +336,16 @@ class GuiRefreshTests(unittest.TestCase):
                 ):
                     method()
         self.dialogs.showerror.assert_not_called()
+
+    def test_fields_alone_do_not_cache_the_catalog_or_affect_another_window(self):
+        other = build_controller()
+        self.complete("fields", self.start_request("fields"))
+        self.assertIsNotNone(self.app.anki.fields.loaded)
+        self.assertIsNone(self.app.anki.catalog.loaded)
+        self.assertIsNone(other.anki.fields.loaded)
+        self.app.refresh_anki_catalog_if_needed()
+        self.starters["catalog"].assert_called_once()
+        self.assertFalse(other.anki.catalog.loading)
 
 
 if __name__ == "__main__":

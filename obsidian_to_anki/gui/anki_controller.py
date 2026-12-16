@@ -1,75 +1,42 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from ..models import ExportError
+from ..models import AnkiCatalog, AnkiFieldCatalog, ExportError
+from .refresh import Refresh, RefreshRequest
 from .state import report_gui_error
 
-
-@dataclass(frozen=True)
-class _RefreshRequest:
-    token: int
-    url: str
-    note_type: str | None = None
+if TYPE_CHECKING:
+    from .interfaces import RefreshHost
 
 
-_REQUEST_LOADING_FLAGS = {
-    "connection": "_anki_connection_check_loading",
-    "catalog": "_anki_catalog_loading",
-    "fields": "_anki_field_loading",
-}
+def invalidate_anki_refreshes(app: RefreshHost, *, fields_only: bool = False) -> None:
+    app.anki.invalidate(fields_only=fields_only)
 
 
-def _discard_request(app: object, kind: str) -> None:
-    app._anki_refresh_requests.pop(kind, None)
-    setattr(app, _REQUEST_LOADING_FLAGS[kind], False)
-    if kind == "catalog":
-        app._pending_anki_catalog_url = None
-    elif kind == "fields":
-        app._pending_anki_field_key = None
-
-
-def invalidate_anki_refreshes(app: object, *, fields_only: bool = False) -> None:
-    for kind in ("fields",) if fields_only else _REQUEST_LOADING_FLAGS:
-        _discard_request(app, kind)
-    app._last_loaded_anki_note_type = None
-    if not fields_only:
-        app._last_loaded_anki_url = None
-
-
-def _observe_url(app: object, url: str) -> None:
-    if app._anki_refresh_url is not None and app._anki_refresh_url != url:
+def _observe_url(app: RefreshHost, url: str) -> None:
+    if app.anki.observed_url is not None and app.anki.observed_url != url:
         invalidate_anki_refreshes(app)
-    app._anki_refresh_url = url
+    app.anki.observed_url = url
 
 
-def _observe_note_type(app: object, note_type: str) -> None:
-    if app._anki_refresh_note_type is not None and app._anki_refresh_note_type != note_type:
+def _observe_note_type(app: RefreshHost, note_type: str) -> None:
+    if app.anki.observed_note_type is not None and app.anki.observed_note_type != note_type:
         invalidate_anki_refreshes(app, fields_only=True)
-    app._anki_refresh_note_type = note_type
-
-
-def _begin_request(
-    app: object, kind: str, url: str, note_type: str | None = None
-) -> _RefreshRequest:
-    app._anki_refresh_sequence += 1
-    request = _RefreshRequest(app._anki_refresh_sequence, url, note_type)
-    app._anki_refresh_requests[kind] = request
-    setattr(app, _REQUEST_LOADING_FLAGS[kind], True)
-    return request
+    app.anki.observed_note_type = note_type
 
 
 def _guard_refresh_callback(
-    app: object,
-    kind: str,
-    request: _RefreshRequest,
+    app: RefreshHost,
+    refresh: Refresh,
+    request: RefreshRequest,
     normalize_url: Callable[[str], str],
     callback: Callable[..., None],
 ) -> Callable[..., None]:
     def complete(*args: object, **kwargs: object) -> None:
         # An obsolete completion must never release a newer request's loading flag.
-        if app._closing or app._anki_refresh_requests.get(kind) != request:
+        if app._closing or refresh.pending is not request:
             return
         try:
             current_url = normalize_url(app.anki_connect_url_var.get())
@@ -83,15 +50,14 @@ def _guard_refresh_callback(
                 and app.anki_note_type_var.get().strip() != request.note_type
             )
         ):
-            _discard_request(app, kind)
+            refresh.pending = None
             return
-        del app._anki_refresh_requests[kind]
         callback(*args, **kwargs)
 
     return complete
 
 
-def set_anki_connection_status(app: object, status: str) -> None:
+def set_anki_connection_status(app: RefreshHost, status: str) -> None:
     status_map = {
         "off": ("Sync off", "AnkiOff.TLabel"),
         "loading": ("Checking…", "AnkiPending.TLabel"),
@@ -104,7 +70,7 @@ def set_anki_connection_status(app: object, status: str) -> None:
 
 
 def sync_anki_option_state(
-    app: object,
+    app: RefreshHost,
     apply_widget_state: Callable[[bool, object], None],
 ) -> None:
     sync_enabled = app.sync_to_anki_var.get()
@@ -123,7 +89,7 @@ def sync_anki_option_state(
     )
     if sync_enabled:
         app.start_anki_connection_polling()
-        if app._last_loaded_anki_url is not None:
+        if app.anki.catalog.loaded is not None:
             app.set_anki_connection_status("connected")
         app.refresh_anki_catalog_if_needed()
     else:
@@ -134,7 +100,7 @@ def sync_anki_option_state(
 
 
 def refresh_anki_catalog_if_needed(
-    app: object,
+    app: RefreshHost,
     normalize_anki_connect_url: Callable[[str], str],
 ) -> None:
     if app._closing or not app.sync_to_anki_var.get():
@@ -145,14 +111,14 @@ def refresh_anki_catalog_if_needed(
         invalidate_anki_refreshes(app)
         return
     _observe_url(app, normalized_url)
-    if normalized_url == app._last_loaded_anki_url:
+    if RefreshRequest(normalized_url) == app.anki.catalog.loaded:
         app.refresh_anki_fields_if_needed()
         return
     app.refresh_anki_catalog(show_error_dialog=False)
 
 
 def refresh_anki_fields_if_needed(
-    app: object,
+    app: RefreshHost,
     normalize_anki_connect_url: Callable[[str], str],
 ) -> None:
     if app._closing or not app.sync_to_anki_var.get():
@@ -167,16 +133,13 @@ def refresh_anki_fields_if_needed(
         invalidate_anki_refreshes(app)
         return
     _observe_url(app, normalized_url)
-    if (
-        normalized_url == app._last_loaded_anki_url
-        and note_type_name == app._last_loaded_anki_note_type
-    ):
+    if app.anki.fields.loaded == RefreshRequest(normalized_url, note_type_name):
         return
     app.refresh_anki_fields(note_type_name=note_type_name, show_error_dialog=False)
 
 
 def refresh_anki_catalog(
-    app: object,
+    app: RefreshHost,
     normalize_anki_connect_url: Callable[[str], str],
     start_anki_catalog_refresh: Callable[..., None],
     messagebox_module: object,
@@ -202,11 +165,10 @@ def refresh_anki_catalog(
         )
         return
     _observe_url(app, normalized_url)
-    if app._anki_catalog_loading:
+    if app.anki.catalog.loading:
         return
-    _discard_request(app, "connection")
-    request = _begin_request(app, "catalog", normalized_url)
-    app._pending_anki_catalog_url = normalized_url
+    app.anki.connection.pending = None
+    request = app.anki.catalog.begin(normalized_url)
     if not quiet:
         app.set_anki_connection_status("loading")
         app.status_var.set("Loading Anki decks and note types…")
@@ -216,14 +178,14 @@ def refresh_anki_catalog(
         normalized_url,
         _guard_refresh_callback(
             app,
-            "catalog",
+            app.anki.catalog,
             request,
             normalize_anki_connect_url,
             lambda catalog: app.finish_anki_catalog_refresh_success(catalog, quiet=quiet),
         ),
         _guard_refresh_callback(
             app,
-            "catalog",
+            app.anki.catalog,
             request,
             normalize_anki_connect_url,
             lambda error_message, details=None: app.finish_anki_catalog_refresh_error(
@@ -237,7 +199,7 @@ def refresh_anki_catalog(
 
 
 def refresh_anki_connection(
-    app: object,
+    app: RefreshHost,
     normalize_anki_connect_url: Callable[[str], str],
     start_anki_connection_check: Callable[..., None],
     messagebox_module: object,
@@ -263,9 +225,9 @@ def refresh_anki_connection(
         )
         return
     _observe_url(app, normalized_url)
-    if app._anki_catalog_loading or app._anki_connection_check_loading:
+    if app.anki.catalog.loading or app.anki.connection.loading:
         return
-    request = _begin_request(app, "connection", normalized_url)
+    request = app.anki.connection.begin(normalized_url)
     if not quiet:
         app.set_anki_connection_status("loading")
         app.status_var.set("Checking Anki availability…")
@@ -275,14 +237,14 @@ def refresh_anki_connection(
         normalized_url,
         _guard_refresh_callback(
             app,
-            "connection",
+            app.anki.connection,
             request,
             normalize_anki_connect_url,
             lambda: app.finish_anki_connection_check_success(normalized_url, quiet=quiet),
         ),
         _guard_refresh_callback(
             app,
-            "connection",
+            app.anki.connection,
             request,
             normalize_anki_connect_url,
             lambda error_message, details=None: app.finish_anki_connection_check_error(
@@ -296,7 +258,7 @@ def refresh_anki_connection(
 
 
 def refresh_anki_fields(
-    app: object,
+    app: RefreshHost,
     normalize_anki_connect_url: Callable[[str], str],
     start_anki_field_catalog_refresh: Callable[..., None],
     messagebox_module: object,
@@ -324,10 +286,9 @@ def refresh_anki_fields(
         )
         return
     _observe_url(app, normalized_url)
-    if app._anki_field_loading:
+    if app.anki.fields.loading:
         return
-    request = _begin_request(app, "fields", normalized_url, resolved_note_type)
-    app._pending_anki_field_key = (normalized_url, resolved_note_type)
+    request = app.anki.fields.begin(normalized_url, resolved_note_type)
     app.status_var.set(f"Loading fields for note type '{resolved_note_type}'…")
     app.log(f"Loading Anki field names for note type '{resolved_note_type}'.")
     start_anki_field_catalog_refresh(
@@ -336,14 +297,14 @@ def refresh_anki_fields(
         resolved_note_type,
         _guard_refresh_callback(
             app,
-            "fields",
+            app.anki.fields,
             request,
             normalize_anki_connect_url,
             app.finish_anki_field_refresh_success,
         ),
         _guard_refresh_callback(
             app,
-            "fields",
+            app.anki.fields,
             request,
             normalize_anki_connect_url,
             lambda error_message, details=None: app.finish_anki_field_refresh_error(
@@ -356,15 +317,13 @@ def refresh_anki_fields(
 
 
 def finish_anki_catalog_refresh_success(
-    app: object,
-    catalog: object,
+    app: RefreshHost,
+    catalog: AnkiCatalog,
     set_combobox_choices: Callable[[object, object, str], str],
     *,
     quiet: bool = False,
 ) -> None:
-    app._anki_catalog_loading = False
-    app._last_loaded_anki_url = app._pending_anki_catalog_url
-    app._pending_anki_catalog_url = None
+    app.anki.catalog.succeed()
     set_combobox_choices(app.anki_deck_combobox, catalog.deck_names, app.anki_deck_var.get())
     set_combobox_choices(
         app.anki_note_type_combobox,
@@ -380,7 +339,7 @@ def finish_anki_catalog_refresh_success(
 
 
 def finish_anki_catalog_refresh_error(
-    app: object,
+    app: RefreshHost,
     error_message: str,
     details: str | None,
     messagebox_module: object,
@@ -402,14 +361,14 @@ def finish_anki_catalog_refresh_error(
 
 
 def finish_anki_connection_check_success(
-    app: object,
+    app: RefreshHost,
     normalized_url: str,
     *,
     quiet: bool = False,
 ) -> None:
-    app._anki_connection_check_loading = False
+    app.anki.connection.succeed()
     app.set_anki_connection_status("connected")
-    if app._last_loaded_anki_url != normalized_url:
+    if app.anki.catalog.loaded != RefreshRequest(normalized_url):
         app.refresh_anki_catalog(show_error_dialog=False, quiet=True)
         return
     if not quiet:
@@ -418,7 +377,7 @@ def finish_anki_connection_check_success(
 
 
 def finish_anki_connection_check_error(
-    app: object,
+    app: RefreshHost,
     error_message: str,
     details: str | None,
     messagebox_module: object,
@@ -440,14 +399,11 @@ def finish_anki_connection_check_error(
 
 
 def finish_anki_field_refresh_success(
-    app: object,
-    field_catalog: object,
+    app: RefreshHost,
+    field_catalog: AnkiFieldCatalog,
     set_anki_field_choices: Callable[[object, object, object, str, str], tuple[str, str]],
 ) -> None:
-    app._anki_field_loading = False
-    if app._pending_anki_field_key is not None:
-        app._last_loaded_anki_url, app._last_loaded_anki_note_type = app._pending_anki_field_key
-    app._pending_anki_field_key = None
+    app.anki.fields.succeed()
     set_anki_field_choices(
         app.anki_front_field_combobox,
         app.anki_back_field_combobox,
@@ -461,15 +417,14 @@ def finish_anki_field_refresh_success(
 
 
 def finish_anki_field_refresh_error(
-    app: object,
+    app: RefreshHost,
     error_message: str,
     details: str | None,
     messagebox_module: object,
     *,
     show_error_dialog: bool = True,
 ) -> None:
-    app._anki_field_loading = False
-    app._pending_anki_field_key = None
+    app.anki.fields.clear()
     report_gui_error(
         app,
         error_message,

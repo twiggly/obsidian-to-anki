@@ -9,6 +9,8 @@ from .widgets import attach_tooltip, chip_tray_frame_kwargs
 if TYPE_CHECKING:
     import tkinter as tk
     from tkinter import ttk
+
+    from .app import ExporterApp
 else:
     try:
         import tkinter as tk
@@ -18,7 +20,7 @@ else:
         ttk = None
 
 
-def build_source_section(app: object, parent: object) -> object:
+def build_source_section(app: ExporterApp, parent: object) -> object:
     if tk is None or ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")
 
@@ -101,7 +103,7 @@ def build_source_section(app: object, parent: object) -> object:
     return source
 
 
-def build_formatting_section(app: object, parent: object) -> object:
+def build_formatting_section(app: ExporterApp, parent: object) -> object:
     if ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")
 
@@ -169,7 +171,7 @@ def build_formatting_section(app: object, parent: object) -> object:
     return formatting
 
 
-def build_anki_section(app: object, parent: object) -> object:
+def build_anki_section(app: ExporterApp, parent: object) -> object:
     if ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")
 
@@ -307,7 +309,7 @@ def build_anki_section(app: object, parent: object) -> object:
     return anki_options
 
 
-def build_actions_section(app: object, parent: object) -> object:
+def build_actions_section(app: ExporterApp, parent: object) -> object:
     if ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")
 

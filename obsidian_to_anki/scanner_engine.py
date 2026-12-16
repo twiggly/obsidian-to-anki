@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
@@ -23,6 +25,7 @@ from .scan_filters import iter_markdown_note_paths
 def scan_cards(options: ExportOptions, preview_limit: int = PREVIEW_CARD_LIMIT) -> ScanResult:
     scan_started_at = perf_counter()
     validate_vault_path(options.vault_path)
+    excluded: list[Path] = []
     cards = list(
         iter_cards(
             vault_path=options.vault_path,
@@ -34,6 +37,7 @@ def scan_cards(options: ExportOptions, preview_limit: int = PREVIEW_CARD_LIMIT) 
             italicize_quoted_text=options.italicize_quoted_text,
             flatten_note_links=options.flatten_note_links,
             include_folders=options.include_folders,
+            on_excluded=excluded.append,
         )
     )
     front_groups = group_cards_by_front(cards)
@@ -53,14 +57,18 @@ def scan_cards(options: ExportOptions, preview_limit: int = PREVIEW_CARD_LIMIT) 
         duplicate_fronts=duplicate_fronts,
         duplicate_resolutions=duplicate_resolutions,
         scan_seconds=perf_counter() - scan_started_at,
+        excluded_paths=tuple(excluded),
     )
 
 
 def _iter_parsed_notes(
     vault_path: Path,
     include_folders: tuple[str, ...],
+    on_excluded: Callable[[Path], None] | None,
 ) -> Iterator[tuple[Path, str, set[str]]]:
-    for path in iter_markdown_note_paths(vault_path, include_folders=include_folders):
+    for path in iter_markdown_note_paths(
+        vault_path, include_folders=include_folders, on_excluded=on_excluded
+    ):
         try:
             raw_text = path.read_text(encoding="utf-8-sig")
         except UnicodeDecodeError as exc:
@@ -80,10 +88,12 @@ def _iter_parsed_notes(
 def scan_vault_tags(
     vault_path: Path,
     include_folders: tuple[str, ...] = (),
+    *,
+    on_excluded: Callable[[Path], None] | None = None,
 ) -> tuple[str, ...]:
     validate_vault_path(vault_path)
     tags: set[str] = set()
-    for _, _, note_tags in _iter_parsed_notes(vault_path, include_folders):
+    for _, _, note_tags in _iter_parsed_notes(vault_path, include_folders, on_excluded):
         tags.update(note_tags)
 
     return tuple(sorted(tags, key=str.casefold))
@@ -160,6 +170,8 @@ def resolve_duplicate_fronts(
         )
 
     if strategy == "suffix":
+        # A generated front may also be a real filename, or match another group's suffix.
+        reserved_fronts = set(front_groups)
         replacements: dict[tuple[str, Path], NoteCard] = {}
         duplicate_resolutions: dict[str, tuple[str, ...]] = {}
         for entries in duplicate_groups.values():
@@ -167,10 +179,13 @@ def resolve_duplicate_fronts(
             for original_card, label in zip(
                 entries, build_duplicate_suffix_labels(entries, vault_path), strict=True
             ):
-                updated_card = replace(
-                    original_card,
-                    front=f"{original_card.front} ({label})",
-                )
+                front = f"{original_card.front} ({label})"
+                number = 1
+                while front.casefold() in reserved_fronts:
+                    number += 1
+                    front = f"{original_card.front} ({label} #{number})"
+                reserved_fronts.add(front.casefold())
+                updated_card = replace(original_card, front=front)
                 replacements[(original_card.front.casefold(), original_card.source_path)] = (
                     updated_card
                 )
@@ -188,17 +203,7 @@ def build_duplicate_suffix_labels(cards: Sequence[NoteCard], vault_path: Path) -
     if len({label.casefold() for label in parent_labels}) == len(parent_labels):
         return parent_labels
 
-    full_labels = [duplicate_full_label(card, vault_path) for card in cards]
-    seen_labels: dict[str, int] = defaultdict(int)
-    resolved_labels: list[str] = []
-    for full_label in full_labels:
-        key = full_label.casefold()
-        seen_labels[key] += 1
-        if seen_labels[key] == 1:
-            resolved_labels.append(full_label)
-        else:
-            resolved_labels.append(f"{full_label} #{seen_labels[key]}")
-    return resolved_labels
+    return [duplicate_full_label(card, vault_path) for card in cards]
 
 
 def duplicate_parent_label(card: NoteCard, vault_path: Path) -> str:
@@ -220,18 +225,24 @@ def iter_cards(
     italicize_quoted_text: bool,
     flatten_note_links: bool,
     include_folders: tuple[str, ...],
+    *,
+    on_excluded: Callable[[Path], None] | None = None,
 ) -> Iterator[NoteCard]:
-    for path, body, tags in _iter_parsed_notes(vault_path, include_folders):
+    for path, body, tags in _iter_parsed_notes(vault_path, include_folders, on_excluded):
         if not any(target_tag in tags for target_tag in target_tags):
             continue
 
         front = path.stem.strip()
         back = clean_body(body, flatten_note_links=flatten_note_links)
 
-        if not back.strip():
-            continue
-
         if html_output:
             back = markdownish_to_html(back, italicize_quoted_text=italicize_quoted_text)
+            # The renderer escapes user text. Only its own tags can appear literally.
+            text = re.sub(r"<[^>]+>", "", back)
+        else:
+            text = back
+        # Formatting controls alone have no visible answer. Preserve them inside real text.
+        if not any(not ch.isspace() and unicodedata.category(ch) != "Cf" for ch in text):
+            continue
 
         yield NoteCard(front=front, back=back, tags=sorted(tags), source_path=path)

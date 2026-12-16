@@ -7,6 +7,8 @@ if TYPE_CHECKING:
     import tkinter as tk
     import tkinter.font as tkfont
     from tkinter import ttk
+
+    from .app import ExporterApp
 else:
     try:
         import tkinter as tk
@@ -358,7 +360,7 @@ def render_tag_chips(
 
 
 def build_status_section(
-    app: object, parent: object, *, row: int, log_font: object | None
+    app: ExporterApp, parent: object, *, row: int, log_font: object | None
 ) -> object:
     if tk is None or ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")

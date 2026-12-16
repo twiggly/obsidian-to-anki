@@ -10,7 +10,9 @@ from obsidian_to_anki.anki.note_types import (
 
 class AnkiNoteTypeInstallerTests(unittest.TestCase):
     def test_install_obsidian_definitions_note_type_creates_model_when_missing(self) -> None:
-        invoke = mock.Mock(side_effect=[6, [], None])
+        invoke = mock.Mock(
+            side_effect=[6, [], {"id": 99, "name": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME}]
+        )
 
         result = install_obsidian_definitions_note_type(
             "http://127.0.0.1:8765",
@@ -32,6 +34,7 @@ class AnkiNoteTypeInstallerTests(unittest.TestCase):
                 [OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME],
                 ["Front", "Back"],
                 {"Word to Definition": {"Front": "old", "Back": "old"}},
+                {"css": "old"},
                 None,
                 None,
                 None,
@@ -44,9 +47,40 @@ class AnkiNoteTypeInstallerTests(unittest.TestCase):
         )
 
         self.assertFalse(result.created)
-        self.assertEqual(invoke.call_args_list[4].args[1], "modelTemplateAdd")
-        self.assertEqual(invoke.call_args_list[5].args[1], "updateModelTemplates")
-        self.assertEqual(invoke.call_args_list[6].args[1], "updateModelStyling")
+        self.assertEqual(invoke.call_args_list[4].args[1], "modelStyling")
+        self.assertEqual(invoke.call_args_list[5].args[1], "modelTemplateAdd")
+        self.assertEqual(invoke.call_args_list[6].args[1], "updateModelTemplates")
+        self.assertEqual(invoke.call_args_list[7].args[1], "updateModelStyling")
+        updated = invoke.call_args_list[6].args[2]["model"]["templates"]
+        self.assertEqual(list(updated), ["Word to Definition"])
+
+    def test_late_failure_reports_previous_template_changes_and_preserves_cause(self) -> None:
+        failure = AnkiConnectError("Could not save CSS")
+        invoke = mock.Mock(
+            side_effect=[
+                6,
+                [OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME],
+                ["Front", "Back"],
+                {"Word to Definition": {"Front": "old", "Back": "old"}},
+                {"css": "old"},
+                None,
+                None,
+                failure,
+            ]
+        )
+        with self.assertRaises(AnkiConnectError) as error:
+            install_obsidian_definitions_note_type("url", invoke_anki_connect_fn=invoke)
+        self.assertIn("Word to Definition", str(error.exception))
+        self.assertIn("Could not save CSS", str(error.exception))
+        self.assertIs(error.exception.__cause__, failure)
+
+    def test_invalid_styling_response_stops_before_adding_templates(self) -> None:
+        invoke = mock.Mock(
+            side_effect=[6, [OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME], ["Front", "Back"], {}, {}]
+        )
+        with self.assertRaises(AnkiConnectError):
+            install_obsidian_definitions_note_type("url", invoke_anki_connect_fn=invoke)
+        self.assertEqual(invoke.call_count, 5)
 
     def test_install_obsidian_definitions_note_type_rejects_conflicting_existing_fields(
         self,

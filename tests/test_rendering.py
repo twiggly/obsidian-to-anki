@@ -11,6 +11,29 @@ class RenderingTests(unittest.TestCase):
         rendered = render_inline_text("Use `a < b` here")
         self.assertEqual(rendered, "Use <code>a &lt; b</code> here")
 
+    def test_label_without_a_gloss_is_escaped_ordinary_text(self) -> None:
+        self.assertEqual(markdownish_to_html("noun"), "<div>noun</div>")
+        self.assertEqual(
+            markdownish_to_html("verb (A & B < C)"),
+            "<div>verb (A &amp; B &lt; C)</div>",
+        )
+
+    def test_adjacent_labels_preserve_the_label_without_a_gloss(self) -> None:
+        self.assertEqual(markdownish_to_html("noun\nverb"), "<div>noun</div>\n<div>verb</div>")
+        self.assertEqual(
+            markdownish_to_html("noun\nverb\n- to run"),
+            '<div>noun</div>\n<div class="dictionary-entry"><div class="pos">verb</div>'
+            "<ul><li>to run</li></ul></div>",
+        )
+        for separator in ("\n", "\n\n"):
+            with self.subTest(separator=separator):
+                rendered = markdownish_to_html(f"noun{separator}verb\nto run")
+                self.assertEqual(
+                    rendered,
+                    '<div>noun</div>\n<div class="dictionary-entry"><div class="pos">verb</div>'
+                    '<div class="gloss">to run</div></div>',
+                )
+
     def test_markdownish_to_html_formats_dictionary_style_entries(self) -> None:
         rendered = markdownish_to_html(
             "noun\nan informal private conversation or discussion\n- a meeting or conference of members of a particular group"

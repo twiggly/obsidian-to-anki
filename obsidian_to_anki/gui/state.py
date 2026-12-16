@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from ..common import duplicate_handling_display_label, normalize_duplicate_handling
 from ..models import ExportError
 from .settings import _SCALAR_SETTINGS
 
+if TYPE_CHECKING:
+    from .interfaces import SettingsHost, StatusHost
+
 
 def report_gui_error(
-    app: object,
+    app: StatusHost,
     error_message: str,
     details: str | None = None,
     *,
@@ -44,7 +48,7 @@ def sanitize_string_values(values: Sequence[object]) -> list[str]:
 
 
 def apply_default_settings(
-    app: object,
+    app: SettingsHost,
     *,
     default_output_path: str,
     default_target_tag: str,
@@ -73,16 +77,11 @@ def apply_default_settings(
     for key, (variable_name, default) in _SCALAR_SETTINGS.items():
         getattr(app, variable_name).set(overrides.get(key, default))
     app.set_selected_tags_in_listbox([])
-    app.skip_empty_var.set(True)
     app.duplicate_handling_display_var.set(
         duplicate_handling_display_label(default_duplicate_handling)
     )
     app.set_folder_filters_in_listbox([])
-    app._last_loaded_anki_url = None
-    app._last_loaded_anki_note_type = None
-    app._pending_anki_catalog_url = None
-    app._pending_anki_field_key = None
-    app._anki_connection_check_loading = False
+    app.anki.invalidate()
     app.status_var.set(default_status_message)
     app.sync_output_option_state()
     app.sync_html_option_state()
@@ -90,13 +89,13 @@ def apply_default_settings(
 
 
 def apply_saved_settings(
-    app: object,
+    app: SettingsHost,
     settings: dict[str, object],
     *,
     default_duplicate_handling: str,
 ) -> None:
     for key, (variable_name, default) in _SCALAR_SETTINGS.items():
-        if key in {"skip_empty", "duplicate_handling"}:
+        if key == "duplicate_handling":
             continue
         variable = getattr(app, variable_name)
         variable.set(type(default)(settings.get(key, variable.get())))
@@ -108,8 +107,6 @@ def apply_saved_settings(
     else:
         app.tag_var.set("")
         app.set_selected_tags_in_listbox([])
-
-    app.skip_empty_var.set(True)
 
     saved_duplicate_handling = str(
         settings.get("duplicate_handling", app.duplicate_handling_var.get())
@@ -132,7 +129,7 @@ def apply_saved_settings(
     app.sync_anki_option_state()
 
 
-def collect_settings(app: object) -> dict[str, object]:
+def collect_settings(app: SettingsHost) -> dict[str, object]:
     return {
         **{
             key: getattr(app, variable_name).get()
@@ -143,7 +140,7 @@ def collect_settings(app: object) -> dict[str, object]:
     }
 
 
-def sync_status_details_visibility(app: object) -> None:
+def sync_status_details_visibility(app: SettingsHost) -> None:
     if app.status_details_visible:
         app.status_details_var.set("Hide Details")
         app.log_widget.grid()

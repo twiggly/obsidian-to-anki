@@ -15,6 +15,7 @@ class SyncAnki(FakeAnki):
     def __init__(self):
         super().__init__()
         self.next_id = 100
+        self.model_names = ["Basic"]
         self.batch_mode = "normal"
         self.single_error = None
         self.profile_after_add = None
@@ -28,6 +29,7 @@ class SyncAnki(FakeAnki):
             back=payload["fields"]["Back"],
             note_type=payload["modelName"],
         )
+        self.notes[note_id]["tags"] = list(payload["tags"])
         return note_id
 
     def __call__(self, url, action, params=None):
@@ -39,7 +41,7 @@ class SyncAnki(FakeAnki):
         if action == "deckNames":
             return ["Default"]
         if action == "modelNames":
-            return ["Basic"]
+            return self.model_names
         if action == "modelFieldNames":
             return ["Front", "Back"]
         if action == "canAddNotes":
@@ -52,6 +54,9 @@ class SyncAnki(FakeAnki):
                     self.notes[note["id"]]["fields"].update(
                         {name: {"value": value} for name, value in note["fields"].items()}
                     )
+                elif request["action"] == "addTags":
+                    for note_id in request["params"]["notes"]:
+                        self.notes[note_id]["tags"].extend(request["params"]["tags"].split())
             return [None] * len(params["actions"])
         if action == "addNotes":
             ids = [
@@ -70,7 +75,7 @@ class SyncAnki(FakeAnki):
         raise AssertionError(action)
 
 
-class AnkiTrackingTests(unittest.TestCase):
+class SyncTestCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -85,15 +90,17 @@ class AnkiTrackingTests(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(sync, "invoke_anki_connect", side_effect=self.anki)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.invoke = self.enterContext(
+            mock.patch.object(sync, "invoke_anki_connect", side_effect=self.anki)
+        )
 
     def card(self, name="term", back="meaning"):
         source = self.root / f"{name}.md"
         source.write_text(back)
         return NoteCard(name, back, ["definition"], source)
 
+
+class AnkiTrackingTests(SyncTestCase):
     def test_public_sync_records_actual_ids_and_preserves_result_counts(self):
         cards = [self.card(), self.card("other")]
         result = sync.sync_cards_to_anki(self.options, cards)
@@ -226,14 +233,14 @@ class AnkiTrackingTests(unittest.TestCase):
                 sync.sync_cards_to_anki(self.options, [self.card()])
         self.assertEqual(self.anki.calls, [])
 
-    def test_preflight_reuse_avoids_extra_target_and_duplicate_reads(self):
+    def test_preflight_reuse_rechecks_target_and_duplicates_before_writing(self):
         cards = [self.card()]
         preflight = sync.build_anki_preflight_result(self.options, cards)
         self.anki.calls.clear()
         sync.sync_cards_to_anki(self.options, cards, preflight)
         actions = [action for action, _ in self.anki.calls]
         for action in ("version", "deckNames", "modelNames", "findNotes", "canAddNotes"):
-            self.assertNotIn(action, actions)
+            self.assertLess(actions.index(action), actions.index("addNotes"))
         self.assertIn("getActiveProfile", actions)
         self.assertEqual(len(self.store.load().records), 1)
 

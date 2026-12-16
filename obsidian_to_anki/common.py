@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from .models import ExportError, MaskedText
 
-INLINE_TAG_PATTERN = re.compile(r"(?<![\w/])#([A-Za-z0-9_\-/]+)")
-FRONTMATTER_PATTERN = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
+INLINE_TAG_PATTERN = re.compile(r"(?<![\w/])#([\w/-]+)")
+FRONTMATTER_PATTERN = re.compile(r"\A---[ \t]*\n(.*?)^---[ \t]*(?:\n|\Z)", re.DOTALL | re.MULTILINE)
 HTML_COMMENT_PATTERN = re.compile(r"<!--.*?-->", re.DOTALL)
-FENCED_BLOCK_PATTERN = re.compile(r"(^|\n)(```|~~~)[^\n]*\n(.*?)(?:\n\2)(?=\n|\Z)", re.DOTALL)
+FENCED_BLOCK_PATTERN = re.compile(
+    r"(^|\n)(```|~~~)[^\n]*\n(.*?)^\2[ \t]*(?=\n|\Z)", re.DOTALL | re.MULTILINE
+)
 INLINE_CODE_PATTERN = re.compile(r"`[^`\n]*`")
 MARKDOWN_LINK_DESTINATION_PATTERN = re.compile(r"(!?\[[^\]\n]*\]\()([^\n)]*)(\))")
 OBSIDIAN_WIKILINK_TARGET_PATTERN = re.compile(r"(\[\[)([^\]\n]*)(\]\])")
@@ -70,11 +73,26 @@ PART_OF_SPEECH_LABELS = {
 }
 
 
+def expand_user_path(path: Path) -> Path:
+    try:
+        return path.expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ExportError(f"Cannot expand path '{path}': {exc}") from exc
+
+
 def validate_vault_path(vault_path: Path) -> Path:
-    resolved = vault_path.expanduser().resolve()
+    try:
+        resolved = expand_user_path(vault_path).resolve()
+    except (OSError, ValueError) as exc:
+        raise ExportError(f"Cannot resolve vault path '{vault_path}': {exc}") from exc
     if not resolved.exists() or not resolved.is_dir():
         raise ExportError(f"Vault path does not exist or is not a directory: {resolved}")
     return resolved
+
+
+def validate_anki_fields(front: str, back: str) -> None:
+    if not front.strip() or not back.strip() or front.strip() == back.strip():
+        raise ExportError("Choose two different, non-empty Anki fields for the front and back.")
 
 
 def unexpected_error_message(action: str) -> str:
@@ -132,7 +150,22 @@ def duplicate_handling_warning_message(strategy: str, duplicate_count: int) -> s
 
 
 def normalize_tag(tag: str) -> str:
-    return tag.strip().lstrip("#").lower()
+    return unicodedata.normalize("NFC", tag.strip().lstrip("#").lower())
+
+
+def inline_tag_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Include Unicode combining marks without normalizing unrelated note text."""
+    for match in INLINE_TAG_PATTERN.finditer(text):
+        start, end = match.span()
+        if start and unicodedata.category(text[start - 1]).startswith("M"):
+            continue
+        # Python's \w stops before marks in decomposed accents and many scripts.
+        while end < len(text):
+            char = text[end]
+            if not (char.isalnum() or char in "_-/" or unicodedata.category(char).startswith("M")):
+                break
+            end += 1
+        yield start, end
 
 
 def normalize_target_tags(raw_tags: str | Sequence[str]) -> tuple[str, ...]:
@@ -235,12 +268,14 @@ def make_placeholder(prefix: str, token: str, index: int) -> str:
 
 
 def mask_code_regions(text: str) -> MaskedText:
+    if "`" not in text and "~~~" not in text:
+        return MaskedText(text, [], "")
     placeholders: list[str] = []
     token = uuid.uuid4().hex
 
     def replace_fenced(match: re.Match[str]) -> str:
         placeholder = make_placeholder("CODE", token, len(placeholders))
-        placeholders.append(match.group(0))
+        placeholders.append(match.group(0).removeprefix(match.group(1)))
         return f"{match.group(1)}{placeholder}"
 
     masked = FENCED_BLOCK_PATTERN.sub(replace_fenced, text)
@@ -255,6 +290,8 @@ def mask_code_regions(text: str) -> MaskedText:
 
 
 def mask_markdown_link_destinations(text: str) -> MaskedText:
+    if "](" not in text:
+        return MaskedText(text, [], "")
     placeholders: list[str] = []
     token = uuid.uuid4().hex
 
@@ -268,6 +305,8 @@ def mask_markdown_link_destinations(text: str) -> MaskedText:
 
 
 def mask_obsidian_wikilink_targets(text: str) -> MaskedText:
+    if "[[" not in text:
+        return MaskedText(text, [], "")
     placeholders: list[str] = []
     token = uuid.uuid4().hex
 
@@ -297,9 +336,20 @@ def unmask_placeholders(
 
     if placeholders is None or token is None:
         raise ValueError("masked placeholders and token are required for unmasking")
-    for index, original in enumerate(placeholders):
-        text = text.replace(make_placeholder(prefix, token, index), original)
-    return text
+    if not placeholders:
+        return text
+    if len(placeholders) == 1:
+        return text.replace(make_placeholder(prefix, token, 0), placeholders[0])
+
+    # Only restore this layer. Never scan the inserted literals for further matches.
+    marker = re.escape(f"@@{prefix}_{token}_")
+    digits = len(str(len(placeholders) - 1))
+
+    def restore(match: re.Match[str]) -> str:
+        index = int(match[1])
+        return placeholders[index] if index < len(placeholders) else match[0]
+
+    return re.sub(rf"{marker}(0|[1-9][0-9]{{0,{digits - 1}}})@@", restore, text)
 
 
 def unmask_code_regions(

@@ -3,6 +3,21 @@ import unittest
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_deprecated_empty_note_option_cannot_enable_empty_exports(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from obsidian_to_anki.models import ExportOptions
+        from obsidian_to_anki.scanner import scan_cards
+
+        with TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "empty.md").write_text("#definition\n", encoding="utf-8")
+            (vault / "valid.md").write_text("meaning\n#definition", encoding="utf-8")
+            options = ExportOptions(vault, skip_empty=False)
+            self.assertTrue(options.skip_empty)
+            self.assertEqual([card.front for card in scan_cards(options).cards], ["valid"])
+
     def test_legacy_subpackage_facades_reexport_current_implementations(self) -> None:
         modules = {
             "anki_catalog": "anki.catalog",

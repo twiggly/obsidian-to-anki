@@ -10,9 +10,10 @@ from unittest import mock
 from obsidian_to_anki.gui import missing_notes as gui
 from obsidian_to_anki.gui.app import ExporterApp
 from obsidian_to_anki.gui.tasks import start_missing_note_task
-from obsidian_to_anki.missing_notes import LinkReview, MissingNote, MissingReview
+from obsidian_to_anki.missing_notes import LinkReview, MissingNote, MissingReview, ReviewStatus
 from obsidian_to_anki.models import ExportOptions
 from obsidian_to_anki.sync_record import CollectionIdentity, SyncRecord
+from tests.test_gui_controller import build_controller
 from tests.test_missing_notes import FakeAnki
 
 
@@ -28,6 +29,82 @@ class Value:
 
 
 class GuiMissingNoteTests(unittest.TestCase):
+    def test_invalid_vault_at_startup_cannot_crash_preview_or_review(self):
+        app = build_controller()
+        app.sync_to_anki_var.set(True)
+        app.vault_var.set("~unresolvable-user/vault")
+        with (
+            mock.patch.object(Path, "expanduser", side_effect=RuntimeError("No home")),
+            mock.patch("obsidian_to_anki.gui.app.messagebox") as form_dialogs,
+            mock.patch.object(gui, "messagebox") as review_dialogs,
+            mock.patch.object(gui, "MissingNotesDialog") as create,
+        ):
+            self.assertIsNone(app.build_options_from_form())
+            gui.open_missing_notes(app)
+            form_dialogs.showerror.assert_called_once()
+            review_dialogs.showerror.assert_called_once()
+            create.assert_not_called()
+        self.assertFalse(app.is_busy)
+
+    def test_linking_and_export_share_validated_scan_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory).resolve()
+            (vault / "Study").mkdir()
+            app = build_controller()
+            app.sync_to_anki_var.set(True)
+            app.vault_var.set(f" {vault} ")
+            app.get_selected_tags_from_listbox.return_value = [" #Definition ", "Other", "other"]
+            app.get_folder_filters_from_listbox.return_value = ["Study/.", "Study"]
+            app.duplicate_handling_var.set(" SUFFIX ")
+            app.quoted_italic_var.set(True)
+            app.anki_deck_var.set(" Default ")
+            app.output_var.set(str(vault / "cards.tsv"))
+            for html in (True, False):
+                app.html_var.set(html)
+                exported = app.build_options_from_form()
+                linked = gui.review_options(app)
+                self.assertEqual(linked, replace(exported, output_path=None))
+                self.assertEqual(linked.include_folders, ("Study",))
+                self.assertEqual(linked.duplicate_handling, "suffix")
+                self.assertEqual(linked.italicize_quoted_text, html)
+                self.assertEqual(linked.anki_deck, "Default")
+            app.output_var.set("")
+            self.assertEqual(gui.review_options(app), linked)
+
+    def test_missing_check_ignores_filters_and_invalid_link_keeps_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = build_controller()
+            app.vault_var.set(directory)
+            app.sync_to_anki_var.set(True)
+            app.get_selected_tags_from_listbox.return_value = []
+            app.get_folder_filters_from_listbox.return_value = ["removed"]
+            app.output_var.set("")
+            with mock.patch.object(gui, "MissingNotesDialog") as create:
+                gui.open_missing_notes(app)
+            options = create.call_args.args[1]
+            self.assertEqual(options.vault_path, Path(directory).resolve())
+            self.assertEqual(options.include_folders, ())
+            dialog = self.dialog()
+            dialog.app = app
+            dialog.mode = "missing"
+            dialog.options = dialog.missing_options = options
+            dialog.refresh = mock.Mock()
+            review = dialog.review
+            with mock.patch.object(gui, "messagebox") as dialogs:
+                dialog.switch_mode()
+                self.assertEqual(dialogs.showerror.call_args.args[0], "Missing tags")
+                app.get_selected_tags_from_listbox.return_value = ["definition"]
+                dialog.switch_mode()
+                self.assertEqual(dialogs.showerror.call_args.args[0], "Invalid folder filter")
+            self.assertIs(dialog.review, review)
+            self.assertEqual(dialog.mode, "missing")
+            dialog.refresh.assert_not_called()
+            app.get_folder_filters_from_listbox.return_value = []
+            dialog.switch_mode()
+            self.assertEqual(dialog.mode, "link")
+            dialog.switch_mode()
+            self.assertIs(dialog.options, options)
+
     def dialog(self):
         dialog = object.__new__(gui.MissingNotesDialog)
         dialog.options = ExportOptions(Path("/vault"))
@@ -56,7 +133,7 @@ class GuiMissingNoteTests(unittest.TestCase):
         )
         return dialog
 
-    def with_entry(self, dialog, candidates=("moved/term.md",), reason="Source file not found"):
+    def with_entry(self, dialog, candidates=("moved/term.md",), status=ReviewStatus.MISSING):
         record = SyncRecord(
             dialog.review.collection,
             1,
@@ -76,7 +153,7 @@ class GuiMissingNoteTests(unittest.TestCase):
             decks=((10, "Default"), (11, "Other")),
             fields={"Front": "term", "Back": "meaning"},
         )
-        entry = MissingNote(record, note, "missing", reason, candidates)
+        entry = MissingNote(record, note, "missing", status, candidates)
         dialog.review = replace(dialog.review, entries=(entry,))
         return entry
 
@@ -94,13 +171,43 @@ class GuiMissingNoteTests(unittest.TestCase):
         details = dialog.details.insert.call_args.args[1]
         self.assertIn("moved/term.md", details)
         self.assertIn("contents not compared", details)
-        self.with_entry(dialog, reason="Conflicting source bindings")
+        self.with_entry(dialog, status=ReviewStatus.BINDING_CONFLICT)
         dialog._show_review(dialog.review)
-        self.assertEqual(
-            dialog.tree.insert.call_args.kwargs["values"][-1], "Conflicting source bindings"
+        self.assertIn(
+            "Conflicting source bindings", dialog.tree.insert.call_args.kwargs["values"][-1]
         )
         dialog._selection_changed()
         self.assertIn("moved/term.md", dialog.details.insert.call_args.args[1])
+
+    def test_wording_cannot_hide_missing_or_show_present_rows(self):
+        dialog = self.dialog()
+        missing = self.with_entry(dialog, candidates=())
+        present = replace(
+            missing,
+            record=replace(missing.record, note_id=2),
+            source_status="present",
+            status=ReviewStatus.PRESENT,
+        )
+        changed = replace(
+            missing,
+            record=replace(missing.record, note_id=3),
+            source_status="present",
+            status=ReviewStatus.CHANGED_IN_ANKI,
+        )
+        review = replace(dialog.review, entries=(missing, present, changed))
+        with mock.patch.dict(
+            "obsidian_to_anki.missing_notes._REVIEW_MESSAGES",
+            {
+                ReviewStatus.MISSING: "Source file exists",
+                ReviewStatus.PRESENT: "Source file not found",
+                ReviewStatus.CHANGED_IN_ANKI: "Source file exists",
+            },
+        ):
+            dialog._show_review(review)
+            self.assertEqual(
+                [call.kwargs["iid"] for call in dialog.tree.insert.call_args_list], ["1", "3"]
+            )
+            self.assertEqual([e.eligible for e in review.entries], [True, False, False])
 
     def test_primary_action_follows_selected_source_hints(self):
         cases = (
@@ -128,7 +235,7 @@ class GuiMissingNoteTests(unittest.TestCase):
                 entry = self.with_entry(
                     dialog,
                     candidates=candidates,
-                    reason="Source file not found" if eligible else "Changed in Anki",
+                    status=ReviewStatus.MISSING if eligible else ReviewStatus.CHANGED_IN_ANKI,
                 )
                 other = replace(
                     entry, record=replace(entry.record, note_id=2), source_candidates=()
@@ -168,6 +275,39 @@ class GuiMissingNoteTests(unittest.TestCase):
                 gui.MissingNotesDialog._buttons(dialog)
                 dialog.action_button.configure.assert_called_with(default="normal")
 
+    def test_bulk_confirmation_preserves_review_order_without_scanning_ids_per_entry(self):
+        class OrderedIds(tuple):
+            def __contains__(self, item):
+                raise AssertionError("Repeated tuple membership would be quadratic")
+
+        dialog = self.dialog()
+        entry = self.with_entry(dialog)
+        entries = tuple(
+            replace(
+                entry,
+                record=replace(entry.record, note_id=i, front=f"word{i}"),
+                source_candidates=("moved.md",) if i == 2 else (),
+            )
+            for i in range(1, 1001)
+        )
+        review = replace(dialog.review, entries=entries)
+        for ids in ((990, 1, 7), tuple(range(1000, 0, -1))):
+            with self.subTest(size=len(ids)):
+                text = gui.deletion_confirmation_text(review, OrderedIds(ids))
+                self.assertEqual(text, gui.deletion_confirmation_text(review, set(ids)))
+                self.assertIn(
+                    f"Delete {len(ids)} Anki notes and all {2 * len(ids)} associated cards?", text
+                )
+                self.assertEqual("POSSIBLE MOVED SOURCES" in text, 2 in ids)
+                self.assertEqual(
+                    [
+                        int(line.split(" ")[0][4:])
+                        for line in text.splitlines()
+                        if line.startswith("word")
+                    ],
+                    sorted(ids),
+                )
+
     def test_deletion_text_lists_candidates_for_selected_notes_only(self):
         dialog = self.dialog()
         entry = self.with_entry(dialog)
@@ -203,7 +343,7 @@ class GuiMissingNoteTests(unittest.TestCase):
                 if absent:
                     dialog.review = replace(
                         dialog.review,
-                        entries=(replace(entry, note=None, reason="Already absent in Anki"),),
+                        entries=(replace(entry, note=None, status=ReviewStatus.ABSENT_IN_ANKI),),
                     )
                 gui.MissingNotesDialog._buttons(dialog)
                 dialog.locate_button.configure.assert_called_with(
@@ -266,7 +406,7 @@ class GuiMissingNoteTests(unittest.TestCase):
             entry,
             record=replace(entry.record, note_id=2, front="other", source="old/other.md"),
             source_candidates=("moved/other.md",),
-            reason="Changed in Anki",
+            status=ReviewStatus.CHANGED_IN_ANKI,
         )
         dialog.review = replace(dialog.review, entries=(entry, other))
         dialog.tree.selection.return_value = ("1", "2")
@@ -290,6 +430,7 @@ class GuiMissingNoteTests(unittest.TestCase):
             completed(2)
         self.assertIsNone(dialog.review)
         logs = "\n".join(call.args[0] for call in dialog.app.log.call_args_list)
+        self.assertEqual(dialog.app.log.call_count, 2)
         self.assertIn("old/term.md -> /vault/moved/term.md", logs)
         self.assertIn("old/other.md -> /vault/moved/other.md", logs)
         self.assertEqual(dialog.app.status_var.get(), "Updated 2 local source bindings.")
@@ -528,14 +669,12 @@ class GuiMissingNoteTests(unittest.TestCase):
         dialog.app.set_busy.assert_called_once_with(False)
         dialog.window.destroy.assert_called_once()
 
-    def test_close_waits_for_confirmed_write_and_app_close_does_not_destroy_root(self):
+    def test_dialog_close_waits_for_confirmed_write(self):
         dialog = self.dialog()
         dialog.writing = True
         dialog.close()
         self.assertFalse(dialog.closed)
-        ExporterApp.close(dialog.app)
-        dialog.app.root.destroy.assert_not_called()
-        self.assertIn("wait", dialog.app.status_var.get())
+        dialog.window.destroy.assert_not_called()
 
     def test_new_task_uses_existing_scheduling_and_traceback_handling(self):
         callbacks = []
@@ -693,7 +832,7 @@ class MissingNotesTkSmokeTests(unittest.TestCase):
                         entry,
                         record=replace(entry.record, note_id=2),
                         source_status="present",
-                        reason="Source file exists",
+                        status=ReviewStatus.PRESENT,
                         source_candidates=(),
                     )
                     dialog.review = replace(dialog.review, entries=(entry, present))

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from ..common import duplicate_handling_display_label, format_target_tags
 from ..models import AnkiPreflightSummary, ExportOptions, ScanResult
 from ..rendering import populate_preview_text_widget
+from .logic import preview_count_text
 
 if TYPE_CHECKING:
     import tkinter as tk
@@ -28,12 +29,19 @@ def build_anki_preflight_text(
         if summary.update_count:
             noun = "update" if summary.update_count == 1 else "updates"
             parts.append(f"{summary.update_count} {noun}")
-        if summary.skip_count:
-            noun = "skip" if summary.skip_count == 1 else "skips"
-            parts.append(f"{summary.skip_count} {noun}")
-        return "Anki preflight: " + ", ".join(parts) + "."
+        if summary.tag_only_count:
+            parts.append(f"{summary.tag_only_count} tags only")
+        if summary.unchanged_count:
+            parts.append(f"{summary.unchanged_count} unchanged")
+        skips = summary.skip_count
+        if skips:
+            noun = "skip" if skips == 1 else "skips"
+            parts.append(f"{skips} {noun}")
+        if summary.rejected_count:
+            parts.append(f"{summary.rejected_count} rejected by Anki")
+        return "\n".join(("Anki preflight: " + ", ".join(parts) + ".", *summary.warnings))
     if error_message:
-        return f"Anki preflight unavailable: {error_message}."
+        return f"Anki preflight unavailable: {error_message.rstrip('.')}."
     return None
 
 
@@ -43,12 +51,8 @@ def build_preview_info_text(
     anki_preflight_summary: AnkiPreflightSummary | None = None,
     anki_preflight_error: str | None = None,
 ) -> str:
-    lines = [
-        (
-            f"Showing the first {len(scan_result.preview_cards)} of {scan_result.total_matches} "
-            f"matching cards for {format_target_tags(options.target_tag, options.additional_target_tags)}."
-        )
-    ]
+    tags = format_target_tags(options.target_tag, options.additional_target_tags)
+    lines = [f"{preview_count_text(scan_result)} for {tags}."]
     if options.include_folders:
         lines.append("Included folders: " + ", ".join(options.include_folders) + ".")
     if options.sync_to_anki:
@@ -59,6 +63,12 @@ def build_preview_info_text(
         preflight_text = build_anki_preflight_text(anki_preflight_summary, anki_preflight_error)
         if preflight_text is not None:
             lines.append(preflight_text)
+        if anki_preflight_summary is None or anki_preflight_error is not None:
+            lines.append("Preview again before syncing.")
+            if options.output_path is not None:
+                lines.append(
+                    f"Export TSV Only saves the cards to {options.output_path} without syncing."
+                )
     if scan_result.duplicate_fronts:
         lines.append(f"Duplicate fronts: {len(scan_result.duplicate_fronts)}.")
     return "\n".join(lines)
@@ -77,6 +87,7 @@ def show_preview_dialog(
     action_label: str = "Export",
     anki_preflight_summary: AnkiPreflightSummary | None = None,
     anki_preflight_error: str | None = None,
+    on_export_only: Callable[[], None] | None = None,
 ) -> None:
     if tk is None or ttk is None:
         raise RuntimeError("Tkinter is not available in this Python installation.")
@@ -97,17 +108,28 @@ def show_preview_dialog(
     container.columnconfigure(1, weight=1)
     container.rowconfigure(1, weight=1)
 
-    info = ttk.Label(
-        container,
-        text=build_preview_info_text(
-            options,
-            scan_result,
-            anki_preflight_summary=anki_preflight_summary,
-            anki_preflight_error=anki_preflight_error,
-        ),
-        justify="left",
+    # A long error or many binding conflicts must leave room for the action buttons.
+    summary = build_preview_info_text(
+        options, scan_result, anki_preflight_summary, anki_preflight_error
     )
-    info.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+    info_frame = ttk.Frame(container)
+    info_frame.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+    info_frame.columnconfigure(0, weight=1)
+    info = tk.Text(
+        info_frame,
+        font="TkDefaultFont",
+        wrap="word",
+        width=1,
+        height=min(7, len(summary.splitlines()) + 1),
+        padx=6,
+        pady=4,
+    )
+    info_scroll = ttk.Scrollbar(info_frame, orient="vertical", command=info.yview)
+    info.configure(yscrollcommand=info_scroll.set)
+    info.insert("1.0", summary)
+    info.configure(state="disabled")
+    info.grid(row=0, column=0, sticky="ew")
+    info_scroll.grid(row=0, column=1, sticky="ns")
 
     list_frame = ttk.Frame(container)
     list_frame.grid(row=1, column=0, sticky="nsw", padx=(0, 12))
@@ -142,21 +164,33 @@ def show_preview_dialog(
         if selection:
             show_selected_card(selection[0])
 
+    ready = not options.sync_to_anki or (
+        anki_preflight_summary is not None and anki_preflight_error is None
+    )
+
     def confirm_from_preview() -> None:
-        close_dialog_and_run_action(dialog, on_confirm)
+        if ready:
+            close_dialog_and_run_action(dialog, on_confirm)
 
     for card in cards:
         listbox.insert("end", card.front)
 
     listbox.bind("<<ListboxSelect>>", on_select)
     ttk.Button(button_row, text="Cancel", command=dialog.destroy).grid(row=0, column=0, padx=(0, 8))
+    if not ready and options.output_path is not None and on_export_only is not None:
+        ttk.Button(
+            button_row,
+            text="Export TSV Only",
+            command=lambda: close_dialog_and_run_action(dialog, on_export_only),
+        ).grid(row=0, column=1, padx=(0, 8))
     action_button = ttk.Button(
         button_row,
         text=action_label,
         command=confirm_from_preview,
-        default="active",
+        default="active" if ready else "normal",
+        state="normal" if ready else "disabled",
     )
-    action_button.grid(row=0, column=1)
+    action_button.grid(row=0, column=2)
 
     listbox.selection_set(0)
     show_selected_card(0)

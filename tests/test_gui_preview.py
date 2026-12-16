@@ -60,7 +60,7 @@ class GuiPreviewTests(unittest.TestCase):
 
         info_text = build_preview_info_text(options, scan_result, preflight_summary)
 
-        self.assertIn("Showing the first 1 of 3 matching cards", info_text)
+        self.assertIn("Showing the first 1 of 3 matching notes", info_text)
         self.assertIn("Included folders: Lexicon, Study", info_text)
         self.assertIn("Anki target: Lexicon / Basic.", info_text)
         self.assertIn("Duplicate handling: Stop.", info_text)
@@ -75,7 +75,7 @@ class GuiPreviewTests(unittest.TestCase):
 
         self.assertEqual(
             info_text,
-            "Showing the first 1 of 1 matching cards for #definition.",
+            "Showing 1 matching note for #definition.",
         )
 
     def test_build_anki_preflight_text_includes_skip_counts_and_errors(self) -> None:

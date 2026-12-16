@@ -5,7 +5,7 @@ import re
 from .common import (
     FRONTMATTER_PATTERN,
     HTML_COMMENT_PATTERN,
-    INLINE_TAG_PATTERN,
+    inline_tag_spans,
     mask_code_regions,
     mask_markdown_link_destinations,
     mask_obsidian_wikilink_targets,
@@ -22,16 +22,16 @@ def split_frontmatter(text: str) -> tuple[str, str]:
     match = FRONTMATTER_PATTERN.match(normalized)
     if not match:
         return "", normalized
-    return match.group(1), normalized[match.end() :]
+    return match.group(1).removesuffix("\n"), normalized[match.end() :]
 
 
 def extract_tags(frontmatter: str, body: str) -> set[str]:
     tags = set(extract_frontmatter_tags(frontmatter))
-    body_without_comments = HTML_COMMENT_PATTERN.sub("", body)
-    masked_code = mask_code_regions(body_without_comments)
-    masked_links = mask_markdown_link_destinations(masked_code.text)
-    masked_wikilinks = mask_obsidian_wikilink_targets(masked_links.text)
-    tags.update(normalize_tag(tag) for tag in INLINE_TAG_PATTERN.findall(masked_wikilinks.text))
+    masked_code = mask_code_regions(body)
+    body_without_comments = HTML_COMMENT_PATTERN.sub("", masked_code.text)
+    masked_links = mask_markdown_link_destinations(body_without_comments)
+    text = mask_obsidian_wikilink_targets(masked_links.text).text
+    tags.update(normalize_tag(text[start:end]) for start, end in inline_tag_spans(text))
     return {tag for tag in tags if tag}
 
 
@@ -55,12 +55,11 @@ def extract_frontmatter_tags(frontmatter: str) -> set[str]:
             continue
 
         key = key_match.group(1).lower()
-        value = key_match.group(2).strip()
-
         if key != "tags":
             index += 1
             continue
 
+        value = strip_yaml_inline_comment(key_match.group(2).strip())
         if value:
             tags.update(parse_frontmatter_tag_value(value))
             index += 1
@@ -69,7 +68,7 @@ def extract_frontmatter_tags(frontmatter: str) -> set[str]:
         index += 1
         while index < len(lines):
             item_line = lines[index]
-            if not item_line.strip():
+            if not item_line.strip() or item_line.lstrip().startswith("#"):
                 index += 1
                 continue
             if not re.match(r"^\s*-\s+", item_line):

@@ -24,6 +24,29 @@ def build_options() -> ExportOptions:
 
 
 class AnkiCatalogTests(unittest.TestCase):
+    def test_malformed_names_stop_catalog_and_target_before_the_next_request(self) -> None:
+        for action, prefix, name in (
+            ("deckNames", [5], "Lexicon"),
+            ("modelNames", [5, ["Lexicon"]], "Basic"),
+        ):
+            for invalid in (None, False, name, {name: 1}, [name, None], [name, " "]):
+                for operation in (fetch_anki_catalog, validate_anki_target):
+                    with self.subTest(action=action, invalid=invalid, operation=operation):
+                        invoke = mock.Mock(side_effect=[*prefix, invalid])
+                        arg = (
+                            build_options() if operation == validate_anki_target else "http://anki"
+                        )
+                        with self.assertRaisesRegex(AnkiConnectError, action):
+                            operation(arg, invoke_anki_connect_fn=invoke)
+                        self.assertEqual(invoke.call_count, len(prefix) + 1)
+
+    def test_malformed_model_field_names_stop_target_validation(self) -> None:
+        for invalid in ("FrontBack", ["Front", None], ["Front", "Back", ""]):
+            with self.subTest(invalid=invalid):
+                invoke = mock.Mock(side_effect=[5, ["Lexicon"], ["Basic"], invalid])
+                with self.assertRaisesRegex(AnkiConnectError, "modelFieldNames"):
+                    validate_anki_target(build_options(), invoke_anki_connect_fn=invoke)
+
     def test_fetch_anki_catalog_sorts_results(self) -> None:
         invoke = mock.Mock(side_effect=[5, ["lexicon", "Default"], ["basic", "Cloze"]])
 

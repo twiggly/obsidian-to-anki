@@ -14,13 +14,15 @@ from .common import (
     normalize_anki_existing_notes,
     normalize_duplicate_handling,
     normalize_tag,
+    validate_anki_fields,
     validate_vault_path,
 )
 from .delivery import deliver_cards
+from .exporting import resolve_tsv_output_path
 from .gui import launch_gui
-from .models import ExportError, ExportOptions
+from .models import ExportError, ExportOptions, PartialDeliveryError
 from .reporting import attach_delivery_report, delivery_complete_message, timing_breakdown_lines
-from .scan_filters import normalize_folder_filters
+from .scan_filters import format_scan_exclusions, normalize_folder_filters
 from .scanner_engine import build_duplicate_summary, scan_cards
 
 
@@ -130,19 +132,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         vault_path = validate_vault_path(args.vault)
+        output_path = (
+            resolve_tsv_output_path(args.output, vault_path) if args.output is not None else None
+        )
         include_folders = normalize_folder_filters(args.include_folder, vault_path)
         duplicate_handling = normalize_duplicate_handling(args.duplicate_handling)
         anki_existing_notes = normalize_anki_existing_notes(args.anki_existing_notes)
-    except ExportError as exc:
+        if args.anki:
+            validate_anki_fields(args.anki_front_field, args.anki_back_field)
+    except (ExportError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     options = ExportOptions(
         vault_path=vault_path,
-        output_path=args.output.expanduser().resolve() if args.output is not None else None,
+        output_path=output_path,
         target_tag=normalize_tag(args.tag),
         html_output=args.html,
-        skip_empty=True,
         italicize_quoted_text=effective_italicize_quoted_text(
             args.html,
             args.italicize_quoted_text,
@@ -161,6 +167,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         scan_result = scan_cards(options, preview_limit=0)
+        if scan_result.excluded_paths:
+            print(format_scan_exclusions(scan_result.excluded_paths), file=sys.stderr)
         if scan_result.duplicate_fronts:
             print(
                 "Warning: "
@@ -174,7 +182,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         delivery_result = deliver_cards(options, scan_result.cards)
         delivery_result = attach_delivery_report(options, scan_result, delivery_result)
     except (ExportError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        if isinstance(exc, PartialDeliveryError):
+            print(exc.export_message)
+            print(f"Error: {exc.sync_message}", file=sys.stderr)
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        if isinstance(exc, ExportError) and exc.report_text:
+            print(exc.report_text, file=sys.stderr)
         return 1
 
     if scan_result.total_matches == 0:
@@ -194,4 +208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(line)
     if delivery_result.report_text is not None:
         print(delivery_result.report_text, end="")
+    if delivery_result.sync_result and delivery_result.sync_result.incomplete:
+        print("Error: Anki sync incomplete. Review the sync report.", file=sys.stderr)
+        return 1
     return 0

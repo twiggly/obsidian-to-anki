@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..anki.sync import OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME
 from ..models import (
@@ -10,11 +13,15 @@ from ..models import (
     ExportOptions,
     ScanResult,
 )
+from ..scan_filters import format_scan_exclusions
 from .missing_notes import sync_review_button_state
 from .state import report_gui_error
 
+if TYPE_CHECKING:
+    from .interfaces import DeliveryHost
 
-def set_busy(app: object, busy: bool) -> None:
+
+def set_busy(app: DeliveryHost, busy: bool) -> None:
     app.is_busy = busy
     if busy:
         app.preview_button.state(["disabled"])
@@ -45,7 +52,7 @@ def set_busy(app: object, busy: bool) -> None:
     sync_review_button_state(app)
 
 
-def log(app: object, message: str) -> None:
+def log(app: DeliveryHost, message: str) -> None:
     app.log_widget.configure(state="normal")
     app.log_widget.insert("end", message + "\n")
     app.log_widget.see("end")
@@ -53,7 +60,7 @@ def log(app: object, message: str) -> None:
 
 
 def start_preview(
-    app: object,
+    app: DeliveryHost,
     *,
     replace_options: Callable[..., ExportOptions],
     format_target_tags: Callable[[str, tuple[str, ...]], str],
@@ -123,7 +130,7 @@ def start_preview(
 
 
 def finish_preview_success(
-    app: object,
+    app: DeliveryHost,
     options: ExportOptions,
     scan_result: ScanResult,
     anki_preflight_summary: AnkiPreflightSummary | None,
@@ -133,12 +140,20 @@ def finish_preview_success(
     preview_no_matches_message: Callable[[str, tuple[str, ...], tuple[str, ...]], str],
     preview_ready_message: Callable[[ScanResult], str],
     timing_breakdown_lines: Callable[[ScanResult, DeliveryResult | None], list[str]],
-    duplicate_front_warning_message: Callable[[dict[str, tuple[object, ...]], str], str | None],
+    duplicate_front_warning_message: Callable[
+        [dict[str, tuple[Path, ...]], str, dict[str, tuple[str, ...]]], str | None
+    ],
     show_preview_dialog: Callable[..., None],
     delivery_action_label: Callable[[ExportOptions], str],
     messagebox_module: object,
 ) -> None:
     app.set_busy(False)
+    if scan_result.excluded_paths:
+        app.log(format_scan_exclusions(scan_result.excluded_paths))
+        messagebox_module.showwarning(
+            "Excluded vault entries",
+            format_scan_exclusions(scan_result.excluded_paths, summary_only=True),
+        )
     if scan_result.total_matches == 0:
         message = preview_no_matches_message(
             options.target_tag,
@@ -159,6 +174,7 @@ def finish_preview_success(
     warning_message = duplicate_front_warning_message(
         scan_result.duplicate_fronts,
         options.duplicate_handling,
+        scan_result.duplicate_resolutions,
     )
     if warning_message is not None:
         duplicate_count = len(scan_result.duplicate_fronts)
@@ -175,6 +191,9 @@ def finish_preview_success(
     if anki_preflight_error is not None:
         app.log(f"Anki preflight unavailable: {anki_preflight_error}")
 
+    def export_only() -> None:
+        app.begin_delivery(replace(options, sync_to_anki=False), scan_result, None)
+
     show_preview_dialog(
         app.root,
         options,
@@ -183,11 +202,12 @@ def finish_preview_success(
         anki_preflight_error=anki_preflight_error,
         on_confirm=lambda: app.begin_delivery(options, scan_result, anki_preflight_result),
         action_label=delivery_action_label(options),
+        on_export_only=export_only if options.output_path is not None else None,
     )
 
 
 def finish_preview_error(
-    app: object,
+    app: DeliveryHost,
     error_message: str,
     details: str | None = None,
     *,
@@ -204,7 +224,7 @@ def finish_preview_error(
 
 
 def begin_delivery(
-    app: object,
+    app: DeliveryHost,
     options: ExportOptions,
     scan_result: ScanResult,
     anki_preflight_result: AnkiPreflightResult | None,
@@ -235,7 +255,7 @@ def begin_delivery(
 
 
 def finish_delivery_success(
-    app: object,
+    app: DeliveryHost,
     options: ExportOptions,
     scan_result: ScanResult,
     delivery_result: DeliveryResult,
@@ -268,13 +288,15 @@ def finish_delivery_success(
     for line in timing_breakdown_lines(scan_result, delivery_result):
         app.log(line)
     if delivery_result.report_text is not None:
-        for line in delivery_result.report_text.rstrip().splitlines():
-            app.log(line)
+        app.log(delivery_result.report_text.rstrip("\n"))
+    if delivery_result.sync_result and delivery_result.sync_result.incomplete:
+        messagebox_module.showwarning("Anki sync incomplete", message)
+        return
     messagebox_module.showinfo(delivery_complete_title(options), message)
 
 
 def finish_delivery_error(
-    app: object,
+    app: DeliveryHost,
     error_message: str,
     details: str | None = None,
     *,

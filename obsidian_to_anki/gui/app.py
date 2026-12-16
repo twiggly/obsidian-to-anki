@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
-from ..anki.sync import OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME, normalize_anki_connect_url
+from ..anki.configuration import ConfigurationPlan
+from ..anki.deck_settings import (
+    recommended_deck_settings_preset_name as recommended_deck_settings_preset_name,
+)
+from ..anki.sync import normalize_anki_connect_url, review_deck_settings, review_note_type_install
 from ..common import (
     duplicate_handling_display_label,
     duplicate_handling_from_display,
@@ -81,8 +86,8 @@ from .bootstrap import (
     configure_root_window,
     initialize_form_variables,
     initialize_runtime_state,
-    initialize_widget_placeholders,
 )
+from .configuration import confirm_configuration_changes
 from .delivery_controller import (
     begin_delivery as begin_delivery_helper,
 )
@@ -107,9 +112,10 @@ from .delivery_controller import (
 from .delivery_controller import (
     start_preview as start_preview_helper,
 )
+from .interfaces import WindowBindings
 from .logic import (
+    ExportForm,
     FormValidationError,
-    build_export_options_from_values,
     build_tag_scan_request,
     delivery_action_label,
     delivery_complete_title,
@@ -118,10 +124,10 @@ from .logic import (
     export_no_cards_message,
     preview_no_matches_message,
     preview_ready_message,
-    recommended_deck_settings_confirmation_message,
 )
 from .missing_notes import open_missing_notes, sync_review_button_state
 from .preview import show_preview_dialog
+from .refresh import RefreshRequest
 from .selection_controller import (
     add_folder_filter as add_folder_filter_helper,
 )
@@ -149,7 +155,12 @@ from .selection_controller import (
 from .selection_controller import (
     set_selected_tags as set_selected_tags_helper,
 )
-from .settings import delete_gui_settings, load_gui_settings, save_gui_settings
+from .settings import (
+    DamagedSettingsError,
+    delete_gui_settings,
+    load_gui_settings,
+    save_gui_settings,
+)
 from .state import (
     apply_default_settings as apply_default_settings_helper,
 )
@@ -164,11 +175,13 @@ from .state import (
     sync_status_details_visibility as sync_status_details_visibility_helper,
 )
 from .tasks import (
+    shutdown_tasks,
     start_anki_catalog_refresh,
     start_anki_connection_check,
     start_anki_deck_settings_update,
     start_anki_field_catalog_refresh,
     start_anki_note_type_install,
+    start_configuration_review,
     start_delivery,
     start_preview_scan,
     start_tag_catalog_scan,
@@ -207,10 +220,6 @@ else:
         ttk = None
 
 
-def recommended_deck_settings_preset_name(deck_name: str) -> str:
-    return f"{OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME} - {deck_name}"
-
-
 def remove_folder_filters(
     existing_filters: Sequence[str], selected_indexes: Sequence[int]
 ) -> list[str]:
@@ -239,13 +248,12 @@ def get_combobox_values(combobox: object) -> tuple[str, ...]:
     return ()
 
 
-class ExporterApp:
+class ExporterApp(WindowBindings):
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         configure_root_window(self.root)
         initialize_form_variables(self, tk)
         initialize_runtime_state(self)
-        initialize_widget_placeholders(self)
 
         self.build_ui()
         self.apply_default_settings()
@@ -282,9 +290,13 @@ class ExporterApp:
         )
 
     def apply_saved_settings(self) -> None:
+        def warn(message: str) -> None:
+            self.log(message)
+            messagebox.showwarning("Using default settings", message)
+
         apply_saved_settings_helper(
             self,
-            load_gui_settings(),
+            load_gui_settings(on_warning=warn),
             default_duplicate_handling=DEFAULT_DUPLICATE_HANDLING,
         )
 
@@ -292,19 +304,32 @@ class ExporterApp:
         return collect_settings_helper(self)
 
     def save_settings(self) -> None:
-        save_gui_settings(self.collect_settings())
+        settings = self.collect_settings()
+        try:
+            save_gui_settings(settings)
+        except DamagedSettingsError as exc:
+            if messagebox.askyesno(
+                "Replace damaged settings?",
+                f"{exc}\n\nReplace this file with your current settings? "
+                "Choose No to keep the original file for recovery.",
+                default="no",
+            ):
+                save_gui_settings(settings, replace_damaged=True)
 
     def close(self) -> None:
-        dialog = getattr(self, "_missing_review_dialog", None)
-        if dialog is not None and dialog.writing:
-            self.status_var.set("Please wait for the confirmed missing-note operation to finish.")
+        if self._closing:
             return
         self._closing = True
-        if dialog is not None:
-            dialog.close(force=True)
         invalidate_anki_refreshes(self)
         self.cancel_anki_connection_refresh()
         self.stop_anki_connection_polling()
+        self.status_var.set("Please wait for background operations to finish before closing.")
+        shutdown_tasks(self.root, self._finish_close)
+
+    def _finish_close(self) -> None:
+        dialog = getattr(self, "_missing_review_dialog", None)
+        if dialog is not None:
+            dialog.close(force=True)
         try:
             self.save_settings()
         except OSError as exc:
@@ -322,7 +347,9 @@ class ExporterApp:
             return
         if not messagebox.askyesno(
             "Reset settings",
-            "Reset the app back to its default settings?",
+            "Delete the saved settings file and restore defaults? This also deletes any "
+            "damaged settings file. Your sync records will be kept.",
+            default="no",
         ):
             return
         try:
@@ -411,38 +438,66 @@ class ExporterApp:
             show_error_dialog=show_error_dialog,
         )
 
-    def install_obsidian_definitions_note_type(self) -> None:
-        if (
-            self.is_busy
-            or self._anki_catalog_loading
-            or self._anki_field_loading
-            or self._anki_note_type_install_loading
-        ):
-            return
-
-        self._anki_note_type_install_loading = True
-        self.set_busy(True)
-        self.status_var.set(f"Installing the {OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME} note type…")
-        self.log(
-            f"Installing or updating the {OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME} note type in Anki."
+    def _configuration_busy(self) -> bool:
+        return (
+            self._closing
+            or self.is_busy
+            or self.anki.catalog.loading
+            or self.anki.fields.loading
+            or self.anki.configuration is not None
         )
-        start_anki_note_type_install(
-            self.root,
-            self.anki_connect_url_var.get(),
+
+    def _review_configuration[Result](
+        self,
+        url: str,
+        read_plan: Callable[[], ConfigurationPlan[Result]],
+        start_write: Callable[..., None],
+        on_success: Callable[[Result], None],
+        on_error: Callable[[str, str | None], None],
+        *,
+        deck: str | None = None,
+    ) -> None:
+        def review(plan: ConfigurationPlan[Result]) -> None:
+            accepted = not plan.steps or confirm_configuration_changes(self.root, plan.details)
+            if self._closing:
+                return
+            if not accepted:
+                self.anki.configuration = None
+                self.set_busy(False)
+                self.status_var.set("Cancelled. No Anki settings were changed.")
+                return
+            if url != self.anki_connect_url_var.get() or (
+                deck is not None and deck != self.anki_deck_var.get().strip()
+            ):
+                on_error("The Anki target changed. Review the changes again.", None)
+                return
+            if not plan.steps:
+                on_success(plan.result)
+                return
+            self.status_var.set(f"Applying reviewed changes to {plan.target}…")
+            self.log(self.status_var.get())
+            start_write(on_success, on_error, approved_plan=plan)
+
+        self.set_busy(True)
+        self.status_var.set("Checking current settings in Anki…")
+        start_configuration_review(self.root, read_plan, review, on_error)
+
+    def install_obsidian_definitions_note_type(self) -> None:
+        if self._configuration_busy():
+            return
+        self.anki.configuration = "note_type"
+        url = self.anki_connect_url_var.get()
+        self._review_configuration(
+            url,
+            partial(review_note_type_install, url),
+            partial(start_anki_note_type_install, self.root, url),
             self.finish_anki_note_type_install_success,
             self.finish_anki_note_type_install_error,
         )
 
     def apply_recommended_deck_settings(self) -> None:
-        if (
-            self.is_busy
-            or self._anki_catalog_loading
-            or self._anki_field_loading
-            or self._anki_note_type_install_loading
-            or self._anki_deck_settings_loading
-        ):
+        if self._configuration_busy():
             return
-
         deck_name = self.anki_deck_var.get().strip()
         if not deck_name:
             messagebox.showerror(
@@ -450,23 +505,15 @@ class ExporterApp:
                 "Choose an Anki deck before applying the recommended deck settings.",
             )
             return
-        preset_name = recommended_deck_settings_preset_name(deck_name)
-        if not messagebox.askyesno(
-            "Apply recommended deck settings",
-            recommended_deck_settings_confirmation_message(deck_name, preset_name),
-        ):
-            return
-
-        self._anki_deck_settings_loading = True
-        self.set_busy(True)
-        self.status_var.set(f"Applying the recommended deck settings to '{deck_name}'…")
-        self.log(f"Applying the recommended deck settings to '{deck_name}' in Anki.")
-        start_anki_deck_settings_update(
-            self.root,
-            self.anki_connect_url_var.get(),
-            deck_name,
+        self.anki.configuration = "deck_settings"
+        url = self.anki_connect_url_var.get()
+        self._review_configuration(
+            url,
+            partial(review_deck_settings, url, deck_name),
+            partial(start_anki_deck_settings_update, self.root, url, deck_name),
             self.finish_anki_deck_settings_success,
             self.finish_anki_deck_settings_error,
+            deck=deck_name,
         )
 
     def finish_anki_catalog_refresh_success(
@@ -542,15 +589,16 @@ class ExporterApp:
         )
 
     def finish_anki_note_type_install_success(self, result: AnkiNoteTypeInstallResult) -> None:
-        self._anki_note_type_install_loading = False
+        self.anki.configuration = None
         self.set_busy(False)
         self.set_anki_connection_status("connected")
 
-        message = (
-            f"Installed the Anki note type '{result.note_type_name}' with forward and reverse definition cards."
-            if result.created
-            else f"Updated the Anki note type '{result.note_type_name}' with the latest templates and styling."
-        )
+        if not result.changed:
+            message = f"The Anki note type '{result.note_type_name}' is already up to date."
+        elif result.created:
+            message = f"Installed the Anki note type '{result.note_type_name}' with forward and reverse definition cards."
+        else:
+            message = f"Updated the Anki note type '{result.note_type_name}' with the latest templates and styling."
         self.status_var.set(message)
         self.log(message)
 
@@ -574,10 +622,11 @@ class ExporterApp:
         self.anki_front_field_var.set(front_value)
         self.anki_back_field_var.set(back_value)
         try:
-            self._last_loaded_anki_url = normalize_anki_connect_url(self.anki_connect_url_var.get())
+            url = normalize_anki_connect_url(self.anki_connect_url_var.get())
         except ExportError:
-            self._last_loaded_anki_url = None
-        self._last_loaded_anki_note_type = resolved_note_type
+            self.anki.invalidate()
+        else:
+            self.anki.fields.loaded = RefreshRequest(url, resolved_note_type)
         messagebox.showinfo("Note type ready", message)
 
     def finish_anki_note_type_install_error(
@@ -585,7 +634,7 @@ class ExporterApp:
         error_message: str,
         details: str | None = None,
     ) -> None:
-        self._anki_note_type_install_loading = False
+        self.anki.configuration = None
         self.set_busy(False)
         report_gui_error(
             self,
@@ -596,15 +645,16 @@ class ExporterApp:
         )
 
     def finish_anki_deck_settings_success(self, result: AnkiDeckSettingsResult) -> None:
-        self._anki_deck_settings_loading = False
+        self.anki.configuration = None
         self.set_busy(False)
         self.set_anki_connection_status("connected")
 
-        message = (
-            f"Applied the recommended deck settings to '{result.deck_name}' using the preset '{result.preset_name}'."
-            if result.created
-            else f"Updated the recommended deck settings preset '{result.preset_name}' for '{result.deck_name}'."
-        )
+        if not result.changed:
+            message = f"The preset '{result.preset_name}' already has the recommended settings."
+        elif result.created:
+            message = f"Applied the recommended deck settings to '{result.deck_name}' using the preset '{result.preset_name}'."
+        else:
+            message = f"Updated the recommended deck settings preset '{result.preset_name}' for '{result.deck_name}'."
         self.status_var.set(message)
         self.log(message)
         messagebox.showinfo("Deck settings ready", message)
@@ -614,7 +664,7 @@ class ExporterApp:
         error_message: str,
         details: str | None = None,
     ) -> None:
-        self._anki_deck_settings_loading = False
+        self.anki.configuration = None
         self.set_busy(False)
         report_gui_error(
             self,
@@ -639,8 +689,8 @@ class ExporterApp:
             self.schedule_anki_connection_refresh()
 
     def cancel_anki_connection_refresh(self) -> None:
-        after_id = self._anki_refresh_after_id
-        self._anki_refresh_after_id = None
+        after_id = self.anki.focus_timer
+        self.anki.focus_timer = None
         if after_id is None or not hasattr(self.root, "after_cancel"):
             return
         try:
@@ -650,21 +700,21 @@ class ExporterApp:
 
     def schedule_anki_connection_refresh(self, delay_ms: int = ANKI_FOCUS_REFRESH_DELAY_MS) -> None:
         self.cancel_anki_connection_refresh()
-        if not self.sync_to_anki_var.get():
+        if self._closing or not self.sync_to_anki_var.get():
             return
         if not hasattr(self.root, "after"):
             self.run_anki_connection_refresh()
             return
-        self._anki_refresh_after_id = self.root.after(delay_ms, self.run_anki_connection_refresh)
+        self.anki.focus_timer = self.root.after(delay_ms, self.run_anki_connection_refresh)
 
     def run_anki_connection_refresh(self) -> None:
-        self._anki_refresh_after_id = None
+        self.anki.focus_timer = None
         if self.sync_to_anki_var.get():
             self.refresh_anki_catalog(show_error_dialog=False, quiet=True)
 
     def stop_anki_connection_polling(self) -> None:
-        after_id = self._anki_poll_after_id
-        self._anki_poll_after_id = None
+        after_id = self.anki.poll_timer
+        self.anki.poll_timer = None
         if after_id is None or not hasattr(self.root, "after_cancel"):
             return
         try:
@@ -674,15 +724,15 @@ class ExporterApp:
 
     def start_anki_connection_polling(self) -> None:
         self.stop_anki_connection_polling()
-        if not self.sync_to_anki_var.get() or not hasattr(self.root, "after"):
+        if self._closing or not self.sync_to_anki_var.get() or not hasattr(self.root, "after"):
             return
-        self._anki_poll_after_id = self.root.after(
+        self.anki.poll_timer = self.root.after(
             ANKI_POLL_REFRESH_INTERVAL_MS,
             self.run_anki_connection_poll,
         )
 
     def run_anki_connection_poll(self) -> None:
-        self._anki_poll_after_id = None
+        self.anki.poll_timer = None
         if not self.sync_to_anki_var.get():
             return
         self.refresh_anki_connection(show_error_dialog=False, quiet=True)
@@ -723,25 +773,7 @@ class ExporterApp:
 
     def build_options_from_form(self) -> ExportOptions | None:
         try:
-            return build_export_options_from_values(
-                vault=self.vault_var.get(),
-                output=self.output_var.get(),
-                tag=self.get_selected_tags_from_listbox(),
-                html_output=self.html_var.get(),
-                skip_empty=self.skip_empty_var.get(),
-                italicize_quoted_text=self.quoted_italic_var.get(),
-                raw_folder_filters=self.get_folder_filters_from_listbox(),
-                duplicate_handling=self.duplicate_handling_var.get(),
-                sync_to_anki=self.sync_to_anki_var.get(),
-                anki_connect_url=self.anki_connect_url_var.get(),
-                anki_deck=self.anki_deck_var.get(),
-                anki_note_type=self.anki_note_type_var.get(),
-                anki_front_field=self.anki_front_field_var.get(),
-                anki_back_field=self.anki_back_field_var.get(),
-                anki_existing_notes=self.anki_existing_notes_var.get(),
-                write_tsv=self.write_tsv_var.get(),
-                flatten_note_links=self.flatten_note_links_var.get(),
-            )
+            return ExportForm.from_app(self).build_options()
         except FormValidationError as exc:
             messagebox.showerror(exc.title, exc.message)
             return None

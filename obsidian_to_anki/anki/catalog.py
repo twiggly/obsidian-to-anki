@@ -3,12 +3,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ..common import validate_anki_fields
 from ..models import AnkiCatalog, AnkiFieldCatalog, ExportOptions
 from .connect_client import (
     ANKI_CONNECT_API_VERSION,
     AnkiConnectError,
     invoke_anki_connect,
-    unexpected_anki_response_message,
+    validate_anki_names,
 )
 
 
@@ -34,14 +35,12 @@ def fetch_anki_catalog(
         invoke_anki_connect_fn=invoke_anki_connect_fn,
     )
 
-    deck_names = invoke_anki_connect_fn(anki_connect_url, "deckNames", None)
-    note_type_names = invoke_anki_connect_fn(anki_connect_url, "modelNames", None)
-    if not isinstance(deck_names, list) or not all(isinstance(name, str) for name in deck_names):
-        raise AnkiConnectError(unexpected_anki_response_message("deckNames"))
-    if not isinstance(note_type_names, list) or not all(
-        isinstance(name, str) for name in note_type_names
-    ):
-        raise AnkiConnectError(unexpected_anki_response_message("modelNames"))
+    deck_names = validate_anki_names(
+        invoke_anki_connect_fn(anki_connect_url, "deckNames", None), "deckNames"
+    )
+    note_type_names = validate_anki_names(
+        invoke_anki_connect_fn(anki_connect_url, "modelNames", None), "modelNames"
+    )
 
     return AnkiCatalog(
         deck_names=tuple(sorted(deck_names, key=str.casefold)),
@@ -60,12 +59,9 @@ def fetch_note_type_fields(
         "modelFieldNames",
         {"modelName": note_type_name},
     )
-    if not isinstance(field_names, list) or not all(isinstance(name, str) for name in field_names):
-        raise AnkiConnectError(unexpected_anki_response_message("modelFieldNames"))
-
     return AnkiFieldCatalog(
         note_type_name=note_type_name,
-        field_names=tuple(field_names),
+        field_names=tuple(validate_anki_names(field_names, "modelFieldNames")),
     )
 
 
@@ -75,18 +71,23 @@ def validate_anki_target(
     invoke_anki_connect_fn: Callable[[str, str, dict[str, Any] | None], Any] = invoke_anki_connect,
     fetch_note_type_fields_fn: Callable[..., AnkiFieldCatalog] = fetch_note_type_fields,
 ) -> None:
+    validate_anki_fields(options.anki_front_field, options.anki_back_field)
     check_anki_connection(
         options.anki_connect_url,
         invoke_anki_connect_fn=invoke_anki_connect_fn,
     )
 
-    deck_names = invoke_anki_connect_fn(options.anki_connect_url, "deckNames", None)
+    deck_names = validate_anki_names(
+        invoke_anki_connect_fn(options.anki_connect_url, "deckNames", None), "deckNames"
+    )
     if options.anki_deck not in deck_names:
         raise AnkiConnectError(
             f"The Anki deck '{options.anki_deck}' wasn't found. Create it in Anki or choose a different deck."
         )
 
-    model_names = invoke_anki_connect_fn(options.anki_connect_url, "modelNames", None)
+    model_names = validate_anki_names(
+        invoke_anki_connect_fn(options.anki_connect_url, "modelNames", None), "modelNames"
+    )
     if options.anki_note_type not in model_names:
         raise AnkiConnectError(
             f"The Anki note type '{options.anki_note_type}' wasn't found. Choose another note type in the app or create it in Anki."
@@ -97,6 +98,10 @@ def validate_anki_target(
         options.anki_note_type,
         invoke_anki_connect_fn=invoke_anki_connect_fn,
     ).field_names
+    validate_model_fields(options, field_names)
+
+
+def validate_model_fields(options: ExportOptions, field_names: tuple[str, ...]) -> None:
     missing_fields = [
         field_name
         for field_name in (options.anki_front_field, options.anki_back_field)

@@ -1,6 +1,7 @@
 import copy
 import errno
 import os
+import shlex
 import tempfile
 import unittest
 from dataclasses import replace
@@ -57,12 +58,29 @@ class FakeAnki:
             return self.profile
         if action == "getMediaDirPath":
             return self.media
+        if action == "modelFieldNames":
+            return ["Front", "Back"]
         if action == "notesInfo":
             return [copy.deepcopy(self.notes.get(note_id, {})) for note_id in params["notes"]]
         if action == "cardsInfo":
             return [{"cardId": card, "deckName": self.decks[card]} for card in params["cards"]]
         if action == "findNotes":
-            return list(self.notes)
+            # The app issues a deck and a note-type clause. Anki deck searches
+            # include child decks, so consumers must still check exact membership.
+            deck_clause, type_clause = shlex.split(params["query"])
+            if not deck_clause.startswith("deck:") or not type_clause.startswith("note:"):
+                raise AssertionError(params["query"])
+            deck = deck_clause.removeprefix("deck:")
+            note_type = type_clause.removeprefix("note:")
+            return [
+                note_id
+                for note_id, note in self.notes.items()
+                if note["modelName"] == note_type
+                and any(
+                    self.decks[card] == deck or self.decks[card].startswith(deck + "::")
+                    for card in note["cards"]
+                )
+            ]
         if action == "deleteNotes":
             if self.delete_error and not self.partial_delete:
                 raise self.delete_error
@@ -682,7 +700,7 @@ class MissingNoteTests(unittest.TestCase):
         self.assertEqual(self.anki.deletes, [])
 
     def test_deletion_rechecks_restored_source_content_cards_decks_identity_record(self):
-        for change in ("source", "content", "cards", "deck", "profile", "media", "record"):
+        for change in ("source", "content", "tags", "cards", "deck", "profile", "media", "record"):
             with self.subTest(change=change):
                 (self.vault / "term.md").unlink(missing_ok=True)
                 self.anki = FakeAnki()
@@ -693,6 +711,8 @@ class MissingNoteTests(unittest.TestCase):
                     (self.vault / "term.md").write_text("restored")
                 elif change == "content":
                     self.anki.notes[1]["fields"]["Back"]["value"] = "changed"
+                elif change == "tags":
+                    self.anki.notes[1]["tags"].append("manual")
                 elif change == "cards":
                     self.anki.notes[1]["cards"].append(12)
                     self.anki.decks[12] = "Default"
@@ -707,6 +727,90 @@ class MissingNoteTests(unittest.TestCase):
                 with self.assertRaisesRegex(SyncRecordError, "review changed"):
                     self.delete(review)
                 self.assertEqual(self.anki.deletes, [])
+
+    def test_sparse_and_full_bulk_selection_preserves_acknowledgement_and_transport_order(self):
+        records = [replace(self.record, note_id=i, source=f"term{i}.md") for i in range(1, 9)]
+        for record in records:
+            self.anki.add(record.note_id)
+        self.save(records)
+        self.candidate("moved/term3.md")
+        sparse = (8, 1, 5)
+        result = self.delete(self.review(), sparse)
+        self.assertEqual(result.deleted_ids, sparse)
+        self.assertEqual(self.anki.deletes, [list(sparse)])
+        remaining = (7, 6, 4, 3, 2)
+        review = self.review()
+        with self.assertRaisesRegex(SyncRecordError, "acknowledge"):
+            self.delete(review, remaining)
+        result = self.delete(review, remaining, possible_moves_confirmed=True)
+        self.assertEqual(self.anki.deletes, [list(sparse), list(remaining)])
+        self.assertEqual(result.deleted_ids, remaining)
+        self.assertEqual(self.store.load().records, ())
+
+    def large_deletion(self):
+        ids = tuple(range(251, 0, -1))
+        for i in ids:
+            self.anki.add(i)
+        self.save([replace(self.record, note_id=i, source=f"term{i}.md") for i in ids])
+        return self.review(), ids
+
+    def test_bounded_deletion_preserves_review_order(self):
+        review, ids = self.large_deletion()
+        result = self.delete(review, ids)
+        self.assertEqual(self.anki.deletes, [list(ids[:250]), [1]])
+        self.assertEqual(result.deleted_ids, ids)
+        self.assertEqual(self.store.load().records, ())
+
+    def test_deletion_stops_if_a_later_source_returns(self):
+        review, ids = self.large_deletion()
+
+        def invoke(url, action, params=None):
+            value = self.anki(url, action, params)
+            if action == "deleteNotes":
+                self.candidate("term1.md")
+            return value
+
+        result = delete_missing_notes(
+            review,
+            ids,
+            confirmed=True,
+            all_missing_confirmation="DELETE",
+            store=self.store,
+            invoke=invoke,
+        )
+        self.assertEqual(self.anki.deletes, [list(ids[:250])])
+        self.assertEqual(result.deleted_ids, ids[:250])
+        self.assertEqual(result.not_attempted_ids, (1,))
+        self.assertEqual([r.note_id for r in self.store.load().records], [1])
+
+    def test_uncertain_deletion_is_verified_and_stops_later_batches(self):
+        review, ids = self.large_deletion()
+        self.anki.partial_delete = True
+        self.anki.delete_error = AnkiConnectError("timeout")
+        result = self.delete(review, ids)
+        self.assertEqual(self.anki.deletes, [list(ids[:250])])
+        self.assertEqual(result.deleted_ids, ids[:1])
+        self.assertEqual(result.unresolved_ids, ids[1:250])
+        self.assertEqual(result.not_attempted_ids, (1,))
+        self.assertEqual(len(self.store.load().records), 250)
+
+    def test_changed_display_labels_cannot_authorize_or_prevent_deletion(self):
+        present = self.vault / self.record.source
+        present.write_text("meaning")
+        protected = self.review()
+        with mock.patch.dict(
+            service._REVIEW_MESSAGES,
+            {status: "Source file not found" for status in service.ReviewStatus},
+        ):
+            self.assertFalse(protected.entries[0].eligible)
+            with self.assertRaisesRegex(SyncRecordError, "Only eligible"):
+                self.delete(protected)
+        self.assertFalse(self.anki.deletes)
+        present.unlink()
+        eligible = self.review()
+        with mock.patch.dict(service._REVIEW_MESSAGES, {service.ReviewStatus.MISSING: "Renamed"}):
+            self.assertEqual(eligible.entries[0].reason, "Renamed")
+            self.assertEqual(self.delete(eligible).deleted_ids, (1,))
 
     def test_deleted_notes_are_verified_before_records_are_removed(self):
         self.anki.add(2, front="keep")
@@ -798,6 +902,18 @@ class MissingNoteTests(unittest.TestCase):
         self.assertEqual(self.anki.notes, before)
         self.assertEqual(
             review_existing_notes(self.options, store=self.store, invoke=self.anki).candidates, ()
+        )
+
+    def test_linking_limits_deck_lookup_to_all_possible_matching_fronts(self):
+        self.save([])
+        (self.vault / "term.md").write_text("meaning\n#definition")
+        for i in range(2, 251):
+            self.anki.add(i, front=f"other{i}")
+        self.anki.add(251, back="different")
+        review = review_existing_notes(self.options, store=self.store, invoke=self.anki)
+        self.assertEqual(review.candidates, ())
+        self.assertEqual(
+            [p["cards"] for a, p in self.anki.calls if a == "cardsInfo"], [[10, 11, 2510, 2511]]
         )
 
     def test_ambiguous_different_and_cross_vault_owned_notes_are_not_linked(self):

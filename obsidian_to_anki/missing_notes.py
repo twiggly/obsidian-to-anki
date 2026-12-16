@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-import stat
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from pathlib import Path
 
+from .anki.batching import request_ranges
+from .anki.catalog import fetch_note_type_fields, validate_model_fields
 from .anki.existing_notes import escape_anki_query_value
 from .anki.managed_notes import (
     AnkiTransport,
@@ -14,12 +16,13 @@ from .anki.managed_notes import (
     fetch_managed_notes,
     validate_ids,
 )
-from .common import validate_vault_path
+from .common import validate_anki_fields, validate_vault_path
 from .models import ExportError, ExportOptions
-from .scan_filters import iter_markdown_note_paths
+from .scan_filters import is_regular_source, iter_markdown_note_paths
 from .scanner import scan_cards
 from .sync_record import (
     CollectionIdentity,
+    SourceState,
     SyncRecord,
     SyncRecordError,
     SyncRecordStore,
@@ -29,17 +32,44 @@ from .sync_record import (
 )
 
 
+class ReviewStatus(Enum):
+    ABSENT_IN_ANKI = auto()
+    BINDING_CONFLICT = auto()
+    CHANGED_IN_ANKI = auto()
+    UNSUPPORTED_SOURCE = auto()
+    PRESENT = auto()
+    MISSING = auto()
+
+
+_REVIEW_MESSAGES = {
+    ReviewStatus.ABSENT_IN_ANKI: "Already absent in Anki",
+    ReviewStatus.BINDING_CONFLICT: "Conflicting source bindings; locate the intended source first",
+    ReviewStatus.CHANGED_IN_ANKI: "Changed in Anki since last confirmed; review it in Anki",
+    ReviewStatus.UNSUPPORTED_SOURCE: "Source is not a regular file inside the vault",
+    ReviewStatus.PRESENT: "Source file exists",
+    ReviewStatus.MISSING: "Source file not found",
+}
+
+
 @dataclass(frozen=True)
 class MissingNote:
     record: SyncRecord
     note: ManagedNote | None
-    source_status: str
-    reason: str
+    source_status: SourceState
+    status: ReviewStatus
     source_candidates: tuple[str, ...] = ()
 
     @property
     def eligible(self) -> bool:
-        return self.reason == "Source file not found"
+        return self.status is ReviewStatus.MISSING
+
+    @property
+    def visible(self) -> bool:
+        return self.status is not ReviewStatus.PRESENT
+
+    @property
+    def reason(self) -> str:
+        return _REVIEW_MESSAGES[self.status]
 
     @property
     def display_reason(self) -> str:
@@ -81,6 +111,7 @@ class LinkReview:
     revision: str
     candidates: tuple[LinkCandidate, ...]
     unmatched_count: int
+    excluded_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +119,7 @@ class DeletionResult:
     deleted_ids: tuple[int, ...]
     unresolved_ids: tuple[int, ...]
     warnings: tuple[str, ...] = ()
+    not_attempted_ids: tuple[int, ...] = ()
 
 
 def _invoke(url: str, action: str, params: dict[str, object] | None) -> object:
@@ -109,26 +141,17 @@ def _verify_collection(identity: CollectionIdentity, invoke: AnkiTransport) -> N
 
 def _source_filename_index(root: Path) -> dict[str, tuple[str, ...]]:
     candidates: dict[str, list[str]] = defaultdict(list)
-    for path in iter_markdown_note_paths(root):
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        if any(part.startswith(".") for part in relative.parts):
-            continue
-        current = root
-        try:
-            # Check ancestors without opening files or following directory symlinks.
-            for part in relative.parts:
-                current /= part
-                info = current.lstat()
-                if stat.S_ISLNK(info.st_mode):
-                    break
-            else:
-                if stat.S_ISREG(info.st_mode) and path.resolve(strict=True).is_relative_to(root):
-                    candidates[path.name].append(relative.as_posix())
-        except OSError as exc:
-            raise SyncRecordError(f"Cannot inspect vault source '{current}': {exc}") from exc
+    try:
+        for path in iter_markdown_note_paths(root):
+            # Recheck ancestors before offering a source for a binding.
+            if is_regular_source(path, vault=root):
+                candidates[path.name].append(path.relative_to(root).as_posix())
+    except ExportError as exc:
+        raise SyncRecordError(str(exc)) from exc
+    except OSError as exc:
+        raise SyncRecordError(
+            f"Cannot inspect vault source '{exc.filename or root}': {exc}"
+        ) from exc
     return {
         name: tuple(sorted(paths, key=lambda value: (value.casefold(), value)))
         for name, paths in candidates.items()
@@ -158,23 +181,23 @@ def _build_review(
         note = notes[record.note_id]
         if note is not None and options.anki_deck not in dict(note.decks).values():
             continue
-        status = source_state(root, record.source)
+        source = source_state(root, record.source)
         if note is None:
-            reason = "Already absent in Anki"
+            status = ReviewStatus.ABSENT_IN_ANKI
         elif record.conflict:
-            reason = "Conflicting source bindings; locate the intended source first"
+            status = ReviewStatus.BINDING_CONFLICT
         elif note.note_type != record.note_type or note.fingerprint != record.fingerprint:
-            reason = "Changed in Anki since last confirmed; review it in Anki"
-        elif status == "unsupported":
-            reason = "Source is not a regular file inside the vault"
-        elif status == "present":
-            reason = "Source file exists"
+            status = ReviewStatus.CHANGED_IN_ANKI
+        elif source == "missing":
+            status = ReviewStatus.MISSING
+        elif source == "present":
+            status = ReviewStatus.PRESENT
         else:
-            reason = "Source file not found"
+            status = ReviewStatus.UNSUPPORTED_SOURCE
         candidates = tuple(
             path for path in filenames.get(Path(record.source).name, ()) if path != record.source
         )
-        entries.append(MissingNote(record, note, status, reason, candidates))
+        entries.append(MissingNote(record, note, source, status, candidates))
     _verify_collection(identity, invoke)
     return MissingReview(
         options,
@@ -209,6 +232,63 @@ def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
         raise SyncRecordError("The review was closed or changed. No new operation was started.")
 
 
+def _delete_batches(
+    review: MissingReview,
+    ids: tuple[int, ...],
+    root: Path,
+    invoke: AnkiTransport,
+    cancelled: Callable[[], bool] | None,
+) -> DeletionResult:
+    url = review.collection.url
+    entries = {entry.record.note_id: entry for entry in review.entries}
+    deleted: list[int] = []
+    unresolved: list[int] = []
+    warnings: list[str] = []
+    attempted = 0
+    for start, stop in request_ranges("deleteNotes", "notes", ids, lambda i: str(ids[i])):
+        batch = ids[start:stop]
+        if start:
+            # The first batch follows a fresh review. Recheck later targets after
+            # the preceding write and its read-back before sending another deletion.
+            try:
+                current = fetch_managed_notes(url, batch, invoke, with_decks=True)
+                _verify_collection(review.collection, invoke)
+                if any(
+                    current[i] != entries[i].note
+                    or source_state(root, entries[i].record.source) != "missing"
+                    for i in batch
+                ):
+                    raise SyncRecordError("An Anki note or source changed. Open a fresh review.")
+                _check_cancelled(cancelled)
+            except (ExportError, OSError) as exc:
+                warnings.append(f"Further deletions stopped. {exc}")
+                break
+        attempted = stop
+        try:
+            result = invoke(url, "deleteNotes", {"notes": list(batch)})
+            if result is not None:
+                warnings.append("Anki returned an unexpected deletion response; checking note IDs.")
+        except (ExportError, OSError) as exc:
+            warnings.append(f"Deletion outcome was uncertain: {exc}. The request was not retried.")
+        try:
+            _verify_collection(review.collection, invoke)
+            remaining = fetch_managed_notes(url, batch, invoke)
+            _verify_collection(review.collection, invoke)
+        except (ExportError, OSError) as exc:
+            unresolved.extend(batch)
+            warnings.append(f"Could not verify deletion: {exc}. Records were retained.")
+            break
+        deleted.extend(i for i in batch if remaining[i] is None)
+        unresolved.extend(i for i in batch if remaining[i] is not None)
+        if unresolved:
+            warnings.append(
+                "Some notes remain in Anki. Refresh and review them before trying again."
+            )
+        if warnings:
+            break
+    return DeletionResult(tuple(deleted), tuple(unresolved), tuple(warnings), ids[attempted:])
+
+
 def delete_missing_notes(
     review: MissingReview,
     note_ids: Sequence[int],
@@ -226,10 +306,11 @@ def delete_missing_notes(
     if review.all_missing and all_missing_confirmation != "DELETE":
         raise SyncRecordError("Every recorded source path is missing. Type DELETE to confirm.")
     eligible = {entry.record.note_id for entry in review.entries if entry.eligible}
-    if not set(ids).issubset(eligible):
+    selected = set(ids)
+    if not selected.issubset(eligible):
         raise SyncRecordError("Only eligible tracked notes from this review can be deleted.")
     if possible_moves_confirmed is not True and any(
-        entry.source_candidates for entry in review.entries if entry.record.note_id in ids
+        entry.source_candidates for entry in review.entries if entry.record.note_id in selected
     ):
         raise SyncRecordError(
             "Review the possible source files and acknowledge them before deleting these notes."
@@ -250,57 +331,36 @@ def delete_missing_notes(
         if any(
             source_state(root, entry.record.source) != "missing"
             for entry in review.entries
-            if entry.record.note_id in ids
+            if entry.record.note_id in selected
         ):
             raise SyncRecordError(
                 "A source is available again. Refresh the review before deleting."
             )
-        warnings: list[str] = []
         _check_cancelled(cancelled)
-        try:
-            result = invoke(review.collection.url, "deleteNotes", {"notes": list(ids)})
-            if result is not None:
-                warnings.append("Anki returned an unexpected deletion response; checking note IDs.")
-        except (ExportError, OSError) as exc:
-            warnings.append(f"Deletion outcome was uncertain: {exc}. The request was not retried.")
-        try:
-            _verify_collection(review.collection, invoke)
-            remaining = fetch_managed_notes(review.collection.url, ids, invoke)
-            _verify_collection(review.collection, invoke)
-        except (ExportError, OSError) as exc:
-            return DeletionResult(
-                (),
-                ids,
-                tuple(warnings + [f"Could not verify deletion: {exc}. Records were retained."]),
-            )
-        deleted = tuple(note_id for note_id in ids if remaining[note_id] is None)
-        unresolved = tuple(note_id for note_id in ids if remaining[note_id] is not None)
-        if deleted:
+        result = _delete_batches(review, ids, root, invoke, cancelled)
+        if result.deleted_ids:
+            deleted_ids = set(result.deleted_ids)
             try:
                 store.save(
                     [
                         record
                         for record in book.records
                         if not (
-                            record.collection == review.collection and record.note_id in deleted
+                            record.collection == review.collection and record.note_id in deleted_ids
                         )
                     ],
                     expected_revision=book.revision,
                 )
             except (ExportError, OSError) as exc:
-                warnings.append(
-                    f"Deletion was verified, but the local record could not be saved: {exc}"
-                )
-        if unresolved:
-            warnings.append(
-                "Some notes remain in Anki. Refresh and review them before trying again."
-            )
-        return DeletionResult(deleted, unresolved, tuple(warnings))
+                warning = f"Deletion was verified, but the local record could not be saved: {exc}"
+                return replace(result, warnings=(*result.warnings, warning))
+        return result
 
 
 def _build_link_review(
     options: ExportOptions, store: SyncRecordStore, invoke: AnkiTransport
 ) -> LinkReview:
+    validate_anki_fields(options.anki_front_field, options.anki_back_field)
     root = _root(options)
     scan = scan_cards(options)
     cards = scan.cards
@@ -311,22 +371,33 @@ def _build_link_review(
     )
     book = store.load()
     identity = collection_identity(options.anki_connect_url, invoke)
+    fields = fetch_note_type_fields(
+        identity.url, options.anki_note_type, invoke_anki_connect_fn=invoke
+    )
+    validate_model_fields(options, fields.field_names)
     query = (
         f'deck:"{escape_anki_query_value(options.anki_deck)}" '
         f'note:"{escape_anki_query_value(options.anki_note_type)}"'
     )
     ids = validate_ids(invoke(identity.url, "findNotes", {"query": query}), "findNotes")
-    notes = fetch_managed_notes(identity.url, ids, invoke, with_decks=True)
+    source_fronts = Counter(card.front for card in cards)
+    notes = fetch_managed_notes(
+        identity.url,
+        ids,
+        invoke,
+        with_decks=True,
+        include=lambda note: (
+            note.note_type == options.anki_note_type
+            and note.fields.get(options.anki_front_field) in source_fronts
+        ),
+    )
     matching_notes = [
         note
         for note in notes.values()
-        if note is not None
-        and note.note_type == options.anki_note_type
-        and options.anki_deck in dict(note.decks).values()
+        if note is not None and options.anki_deck in dict(note.decks).values()
     ]
     by_front = {note.fields.get(options.anki_front_field): note for note in matching_notes}
     note_fronts = Counter(note.fields.get(options.anki_front_field) for note in matching_notes)
-    source_fronts = Counter(card.front for card in cards)
     owned = {record.note_id for record in book.records if record.collection == identity}
     candidates = []
     for card in cards:
@@ -342,7 +413,12 @@ def _build_link_review(
             candidates.append(LinkCandidate(readable_source(root, card.source_path), note))
     _verify_collection(identity, invoke)
     return LinkReview(
-        options, identity, book.revision, tuple(candidates), len(cards) - len(candidates)
+        options,
+        identity,
+        book.revision,
+        tuple(candidates),
+        len(cards) - len(candidates),
+        scan.excluded_paths,
     )
 
 

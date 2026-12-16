@@ -144,6 +144,20 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.assert_success(self.run_make("check"))
         self.assertEqual(self.commands(), self.check_commands("virtualenv"))
 
+    def test_native_suite_is_opt_in_and_uses_the_selected_python(self) -> None:
+        self.write_stub(
+            self.bin_directory / "override-python",
+            'printf "%s %s\\n" "${OBSIDIAN_TK_SMOKE:-0}" "$*" >> "$COMMAND_LOG"\n',
+        )
+        self.assert_success(self.run_make("test-native", "PYTHON=override-python"))
+        self.assertEqual(self.commands(), ["1 -m unittest discover -s tests -v"])
+        self.assert_success(self.run_make("test", "PYTHON=override-python"))
+        self.assertEqual(self.commands(), ["0 -m unittest discover -s tests -v"])
+
+    def test_install_smoke_target_uses_the_selected_python(self) -> None:
+        self.assert_success(self.run_make("smoke-install", "PYTHON=override-python"))
+        self.assertEqual(self.commands(), ["override scripts/smoke_install.py"])
+
     def test_check_falls_back_when_project_python_is_missing_or_not_executable(self) -> None:
         for state in ("missing", "not executable"):
             with self.subTest(state=state):

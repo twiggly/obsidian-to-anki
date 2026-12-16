@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest import mock
 
 from obsidian_to_anki import cli
+from obsidian_to_anki.anki import sync
+from obsidian_to_anki.anki.connect_client import AnkiConnectError
 from obsidian_to_anki.cli import main as cli_main
 from obsidian_to_anki.models import AnkiSyncResult, DeliveryResult
 
@@ -20,6 +22,51 @@ def run_cli(argv: list[str]) -> tuple[int, str, str]:
 
 
 class CliTests(unittest.TestCase):
+    def test_declined_addition_is_incomplete_but_an_intentional_skip_succeeds(self):
+        vault = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (vault / "word.md").write_text("meaning\n#definition", encoding="utf-8")
+        for rejected in (True, False):
+            result = AnkiSyncResult(
+                0,
+                int(not rejected),
+                "Default",
+                "Basic",
+                skipped_fronts=() if rejected else ("word",),
+                rejected_fronts=("word",) if rejected else (),
+            )
+            with (
+                self.subTest(rejected=rejected),
+                mock.patch.object(
+                    cli, "deliver_cards", return_value=DeliveryResult(sync_result=result)
+                ),
+            ):
+                status, stdout, stderr = run_cli(["--vault", str(vault), "--anki"])
+                self.assertEqual(status, 1 if rejected else 0)
+                self.assertEqual("Anki sync incomplete" in stderr, rejected)
+                self.assertEqual("Anki declined" in stdout, rejected)
+                self.assertEqual("Existing Anki notes skipped" in stdout, not rejected)
+
+    def test_mixed_delivery_reports_committed_export_even_when_anki_fails(self):
+        vault = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (vault / "word.md").write_text("meaning\n#definition", encoding="utf-8")
+        output = vault / "words.tsv"
+        with (
+            mock.patch(
+                "obsidian_to_anki.sync_record.DEFAULT_SYNC_RECORD_PATH", vault / "sync.json"
+            ),
+            mock.patch.object(sync, "invoke_anki_connect", side_effect=AnkiConnectError("offline")),
+        ):
+            status, stdout, stderr = run_cli(
+                ["--vault", str(vault), "--output", str(output), "--anki"]
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("Exported 1 TSV row", stdout)
+        self.assertIn(str(output), stdout)
+        self.assertNotIn("Added", stdout)
+        self.assertIn("Anki sync incomplete", stderr)
+        self.assertIn("offline", stderr)
+        self.assertEqual(output.read_text(encoding="utf-8-sig"), "word\tmeaning\tdefinition\n")
+
     def test_scan_failures_prevent_delivery_and_preserve_existing_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             vault = Path(directory) / "vault"
@@ -73,7 +120,7 @@ class CliTests(unittest.TestCase):
             )
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("Exported 1 cards", stdout)
+            self.assertIn("Exported 1 TSV row", stdout)
             self.assertEqual(stderr, "")
             self.assertTrue(output_path.exists())
             self.assertIn(
@@ -101,7 +148,7 @@ class CliTests(unittest.TestCase):
             )
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("Exported 2 cards", stdout)
+            self.assertIn("Exported 2 TSV rows", stdout)
             self.assertIn("Warning: Detected 1 duplicate card fronts.", stderr)
             self.assertIn("Appending folder-based suffixes so each front stays unique.", stderr)
             self.assertIn("Term (2 matches)", stderr)
@@ -144,7 +191,7 @@ class CliTests(unittest.TestCase):
             )
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("Exported 1 cards", stdout)
+            self.assertIn("Exported 1 TSV row", stdout)
             self.assertIn("Keeping the first matching note for each front", stderr)
             content = output_path.read_text(encoding="utf-8-sig")
             self.assertEqual(content.count("Term\t"), 1)
@@ -174,7 +221,7 @@ class CliTests(unittest.TestCase):
             )
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("Exported 1 cards", stdout)
+            self.assertIn("Exported 1 TSV row", stdout)
             content = output_path.read_text(encoding="utf-8-sig")
             self.assertIn("Keep\tKeep me\tdefinition", content)
             self.assertNotIn("Skip\tSkip me\tdefinition", content)
@@ -202,7 +249,7 @@ class CliTests(unittest.TestCase):
             )
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("Exported 1 cards", stdout)
+            self.assertIn("Exported 1 TSV row", stdout)
             self.assertEqual(stderr, "")
             content = output_path.read_text(encoding="utf-8-sig")
             self.assertNotIn("Empty\t", content)
@@ -239,7 +286,7 @@ class CliTests(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("Synced 1 cards to Anki deck 'Lexicon' using note type 'Basic'.", stdout)
+            self.assertIn("Added 1 note to Anki deck 'Lexicon' using note type 'Basic'.", stdout)
             self.assertEqual(stderr, "")
             deliver_cards.assert_called_once()
 

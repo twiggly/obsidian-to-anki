@@ -64,11 +64,32 @@ When direct Anki sync is enabled in the GUI:
 - the last-used GUI settings are restored the next time you open the app
 - the status area keeps a compact summary by default, with expandable details
 
+Before applying a note type or preset, review the proposed changes and select
+`Apply Changes`. The review shows the current and proposed templates, CSS and
+settings that would change, including the first two new-card intervals (1 and
+4 days). A template or CSS change affects every note using that note type.
+Cancel leaves Anki untouched. The app skips identical settings and reports
+completed steps if a later change fails. Anki applies each step separately.
+The GUI requires AnkiConnect to identify the profile and media directory
+and checks the reviewed settings again before applying them. Direct Python
+calls to install a model or apply a preset still run without a GUI prompt.
+
+The GUI saves preferences in `~/.obsidian-to-anki-gui.json` using an atomic
+file replacement. If the file contains invalid UTF-8 or malformed JSON, the
+app shows a warning and starts with defaults. On close, choose **No** to keep
+the damaged file for recovery or **Yes** to replace it with the current
+settings. **Reset settings** deletes saved preferences after confirmation.
+It leaves the separate sync record and its lock alone.
+
 Current GUI defaults:
 
 - `Output TSV` starts turned off
 - `Flatten note links` starts turned off
 - note bodies that clean down to empty content are skipped automatically
+
+Python callers can still pass the deprecated `skip_empty` argument to
+`ExportOptions` and `build_export_options_from_values`. It has no effect.
+The GUI ignores this key in older preferences and omits it on save.
 
 ### CLI
 
@@ -117,7 +138,41 @@ obsidian-to-anki \
 
 You can also combine both destinations in one run by providing `--output` and `--anki` together.
 
-When a run has duplicate-front resolutions or skipped/updated Anki notes, the app prints those details in the GUI status log or directly in the CLI output after the summary.
+The app saves the TSV first. If export fails, sync never starts. If sync fails,
+the app reports the saved path and number of exported rows alongside the
+Anki error. The CLI exits with status `1` for incomplete syncs, including
+declined additions and updates blocked by a source or field binding conflict.
+Choosing to skip existing notes is a successful outcome.
+
+You can replace an earlier TSV export. Choose a separate destination from vault
+Markdown files, scan inputs, settings, the sync record and its lock. The app
+checks linked paths too. An unsafe destination stops both deliveries.
+
+The GUI status log and CLI report show duplicate resolutions, field updates,
+tag additions, unchanged notes, skipped matches and additions declined by Anki.
+They count exported TSV rows and Anki notes separately. One note can generate
+several study cards. For example, the bundled note type creates forward and
+reverse cards from one note.
+
+The timing summary shows the scan and any preview preflight separately.
+`delivery total` covers export and sync after the scan. The sync time includes
+the preflight that checks the target again, writes and local tracking.
+An unchanged match requires no write. A preview can still take time to check
+Anki even when all the notes already match.
+
+### Import a TSV into Anki
+
+1. In Anki, choose **File → Import** and select the UTF-8 TSV file.
+2. Choose **Tab** as the field separator. The file has no header row.
+3. Select the deck and note type. Map column 1 to the front field, column 2
+   to the back field and column 3 to **Tags**.
+4. Enable **Allow HTML in fields** for a file exported with `--html` or the
+   GUI's HTML option. Leave it off for plain-text exports.
+5. Check the preview before importing. A quoted field can contain a tab or a
+   line break. A title beginning with `#` is quoted so Anki treats it as text.
+
+In HTML exports the app escapes markup in filenames. For example, a title
+such as `<em>literal</em>` displays with its angle brackets intact.
 
 ## Duplicate Handling
 
@@ -132,6 +187,9 @@ Examples with `suffix`:
 - `Term` becomes `Term (Lexicon)`
 - `Term` becomes `Term (Study)`
 
+If a generated front is already taken, the scanner adds a number inside the
+suffix, such as `Term (Study #2)`. This check ignores differences in case.
+
 ## Anki Sync
 
 Direct sync uses [AnkiConnect](https://github.com/FooSoft/anki-connect). In both the CLI and GUI you can:
@@ -143,14 +201,45 @@ Direct sync uses [AnkiConnect](https://github.com/FooSoft/anki-connect). In both
 
 In the GUI, deck and note type choices are loaded from AnkiConnect and the app auto-selects front and back fields from the available field list. In the CLI, you can still specify the front and back fields explicitly.
 
-Matching existing notes are identified by the selected note type and the configured front field value.
+Choose a note type with two distinct fields for the front and back. An update
+requires one exact match for the note type and configured front, with at least
+one card in the selected deck itself. A card only in a subdeck does not qualify.
+Resolve multiple matches in Anki using the IDs shown in the error. If a note
+belongs to another source or has a binding conflict, sync skips it and reports
+the paths. Review the source binding from the recorded vault.
+
+The configured front determines which note matches. Anki checks whether it
+can create a note separately. For example, if the first field is Back, an
+empty Back or one already used in another deck can prevent creation. The
+report lists declined additions separately from skipped matches.
+
+Confirmation checks the active collection, target, source order, payloads,
+matching notes and deck membership again. If anything relevant changed, open
+a fresh preview. If the Anki check fails and you selected both destinations,
+choose `Export TSV Only` in the preview to save the file for this run. Direct
+sync stays enabled for future previews. Keep the same Anki profile open until delivery
+finishes. Closing the GUI waits for active writes and record locks to finish.
+
+Note and card lookups use pages of up to 250 IDs. The app keeps matching
+fronts across pages so it can detect ambiguous matches. Creation checks and
+batched writes use up to 250 items and 1 MiB of encoded JSON per request.
+If one note exceeds that limit, shorten it and preview again.
+
+After an interrupted sync, the report separates completed, failed, unresolved
+and unattempted changes. The app checks uncertain updates against Anki and
+retains verified progress. It never retries an uncertain write automatically.
+For long lists, open Show Details or read the CLI error output for every item.
+Check unresolved notes in Anki before syncing again, especially additions
+for which Anki returned no usable ID.
 
 ### Local Tracking and Missing Notes
 
-Direct sync from either the GUI or CLI automatically records notes **created by
-this app** in `~/.obsidian-to-anki-sync.json`. Updating or skipping an existing
-Anki note does not automatically adopt it. TSV export and preview do not create
-tracking records.
+Direct sync from either the GUI or CLI records verified notes **created by
+this app** in `~/.obsidian-to-anki-sync.json`. If a newly created note already
+has content outside the two configured fields when the app checks it, sync
+warns you and leaves it untracked for explicit linking. Updating or skipping
+an existing Anki note does not automatically adopt it. TSV export and preview
+do not create tracking records.
 
 Records associate an Anki note ID with its vault, source path, note type, fields,
 and verified Anki content. They are scoped to the connection URL, active Anki
@@ -180,9 +269,13 @@ treated as proof of deletion.
 
 The review lists missing sources and protected notes for the selected deck and
 note type, with their source paths, note IDs, content, and total card counts.
-Notes changed in Anki since their last confirmed record and conflicting source
-bindings are protected. Nothing is selected initially. Unselected notes stay
-tracked and appear again later.
+The saved fingerprint covers the note type and every Anki field, including
+extra fields. Sync retains the previous fingerprint when it detects unrelated
+edits, even during a back-field update. Unchanged matches and tag-only writes
+also leave it intact. Field changes and conflicting source bindings protect
+notes from deletion. Tags alone do not provide lasting deletion protection.
+Changing tags during an open preview or deletion review requires a fresh check.
+Nothing is selected initially. Unselected notes stay tracked and appear again later.
 
 On opening or refreshing the review, the existing vault inventory is also used
 to suggest files with the exact same filename (including case and extension).
@@ -233,7 +326,8 @@ Before deleting, the app rechecks sources and candidate paths, the collection, l
 contents, and card/deck membership. Changed reviews must be refreshed and
 confirmed again. Do not switch Anki profiles during an operation: filesystem
 and Anki checks are not one atomic transaction. Uncertain requests are never
-automatically retried; only verified deletions are removed from the local record.
+automatically retried. The app verifies each batch before continuing and
+removes only confirmed deletions from the local record.
 
 Tracking warnings appear in the GUI status/details and CLI output. Successful
 Anki writes may still have occurred when recording them fails. Corrupt or
@@ -271,8 +365,9 @@ This exports roughly as:
 
 The exporter also supports:
 
-- frontmatter tags
-- HTML comments being ignored for tag detection
+- frontmatter tags, including lists with a comment after `tags:`
+- Unicode tags, so `#café` stays intact and `#definition東京` is a separate tag from `#definition`
+- HTML comments being ignored for tag detection and preserved literally inside code
 - markdown link fragments like `[link](#heading)` not counting as tags
 - Obsidian wikilink heading fragments like `[[#heading|label]]` not counting as tags
 - markdown and Obsidian note links being flattened to readable text by default in the CLI, with a GUI toggle to turn link flattening on when you want it
@@ -281,6 +376,11 @@ The exporter also supports:
 - dot-prefixed vault folders and files like `.obsidian/`, `.trash/`, and `.Hidden.md` being ignored during scans
 
 ### Scan Errors
+
+Find Tags, card scans and linking use the same folder filters. `Study`,
+`./Study` and `Study/.` select the same folder. Use `.` alone for the whole
+vault. Scans report and skip symbolic links and nonregular Markdown files
+such as named pipes. Missing-note inventory always checks the whole vault.
 
 Both card previews and Find Tags stop if a folder or Markdown file within the scan
 scope cannot be read, or if a note is not valid UTF-8 text. The error identifies
@@ -379,16 +479,23 @@ python3.15 -m unittest discover -s tests -v
 ```
 
 The ordinary suite does not open windows or contact Anki. On a desktop with
-Tkinter, you can also run the opt-in native missing-note review smoke test:
+Tkinter, run the full suite with native dialogs enabled.
 
 ```bash
-OBSIDIAN_TK_SMOKE=1 python3.15 -m unittest tests.test_gui_missing_notes.MissingNotesTkSmokeTests -v
+make test-native
 ```
 
-It uses temporary settings/records and mocked Anki responses, including for the
-typed deletion confirmation. No real Anki notes are changed.
+This sets `OBSIDIAN_TK_SMOKE=1`. The native tests exercise preview confirmation,
+configuration changes and missing-note review with temporary files and
+simulated Anki responses. No real Anki notes are changed.
 
 ## Development Checks
+
+The [audit checklist](docs/audit-verification.md) links each of the 24 findings
+to its regression tests. See the [P2 verification notes](docs/p2-verification.md) for request sizes,
+scaling measurements and the disposable collection checks. The
+[P3 verification notes](docs/p3-verification.md) cover Anki text import,
+repeat sync timing and the preview confirmation tests.
 
 Install the optional development tools in a virtual environment, using Python 3.15
 or newer:
@@ -398,13 +505,18 @@ python3.15 -m venv .venv
 .venv/bin/python -m pip install -e '.[dev]'
 ```
 
-Run all checks before submitting changes:
+Run the checks before submitting changes.
 
 ```bash
 make check
+make smoke-install
 ```
 
-This runs Ruff lint checks, verifies formatting, and runs the unit tests. Ruff targets
+`make smoke-install` builds a separate, non-editable installation in a temporary
+virtual environment. It runs the installed command's help and checks an export
+outside the checkout. It may need network access to install build dependencies.
+
+`make check` runs Ruff lint checks, verifies formatting and runs the unit tests. Ruff targets
 Python 3.15 and formats to a 100-character line length. Use `make lint` or
 `make format-check` for individual checks, and `make format` to apply formatting.
 The app and `make test` do not require Ruff.
@@ -433,9 +545,11 @@ temporary directory, outside the checkout. This checks that the installed comman
 and its imports work without relying on the source directory; it does not open
 the GUI or contact Anki.
 
-These checks run the existing test suite without opening GUI windows or contacting
-a live Anki instance. They do not replace a manual GUI smoke test. Superseded
-workflow runs are cancelled automatically.
+The ordinary checks run without opening GUI windows or contacting a live Anki
+instance. Superseded workflow runs are cancelled automatically.
+
+The separate **Native Tk tests** workflow runs `make test-native` on a macOS
+runner on Mondays at 04:23 UTC. You can also start it manually from Actions.
 
 The GitHub repository separately protects `main` by requiring
 `Checks (macOS, Python 3.15)` from GitHub Actions before merging, including for

@@ -1,10 +1,12 @@
 PYTHON ?= $(if $(shell test -x .venv/bin/python && printf yes),.venv/bin/python,python3.15)
 
-.PHONY: help test lint format format-check check sync-main branch pr finish
+.PHONY: help test test-native smoke-install lint format format-check check sync-main branch pr finish
 
 help:
 	@printf '%s\n' \
 		'make test                 Run the test suite' \
+		'make test-native          Include native Tk tests (requires a desktop)' \
+		'make smoke-install        Test a fresh installation outside the checkout' \
 		'make lint                 Run Ruff lint checks' \
 		'make format               Format Python files with Ruff' \
 		'make format-check         Check Python formatting' \
@@ -17,6 +19,12 @@ help:
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v
+
+test-native:
+	OBSIDIAN_TK_SMOKE=1 $(PYTHON) -m unittest discover -s tests -v
+
+smoke-install:
+	$(PYTHON) scripts/smoke_install.py
 
 lint:
 	$(PYTHON) -m ruff check .

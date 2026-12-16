@@ -270,7 +270,7 @@ class GuiLogicTests(unittest.TestCase):
 
         self.assertEqual(
             preview_ready_message(scan_result),
-            "Preview ready. Showing the first 2 of 5 matching cards.",
+            "Preview ready. Showing the first 2 of 5 matching notes.",
         )
         self.assertEqual(
             preview_no_matches_message("definition"),
@@ -315,8 +315,8 @@ class GuiLogicTests(unittest.TestCase):
         self.assertEqual(
             lines,
             [
-                "Timing: scan 2.50s, export 0.20s, sync 0.00s, total 3.60s",
-                "Anki sync: validate 0.00s, check duplicates 0.00s, write changes 0.00s",
+                "Timing: scan 2.50s, export 0.20s, sync 3.40s, delivery total 3.60s",
+                "Anki sync: preflight 0.00s, writes 0.00s, tracking 0.00s",
             ],
         )
 
@@ -354,7 +354,11 @@ class GuiLogicTests(unittest.TestCase):
             )
         }
 
-        message = duplicate_front_warning_message(duplicate_fronts, "suffix")
+        message = duplicate_front_warning_message(
+            duplicate_fronts,
+            "suffix",
+            {"Definition": ("Definition (Lexicon #2)", "Definition (Study)")},
+        )
 
         self.assertEqual(
             message,
@@ -363,7 +367,7 @@ class GuiLogicTests(unittest.TestCase):
             "Current handling: keep all matching notes and add folder suffixes to each front.\n\n"
             "• Definition (2 matches)\n"
             "  Found in: Lexicon, Study\n"
-            "  Will become: Definition (Lexicon), Definition (Study)",
+            "  Will become: Definition (Lexicon #2), Definition (Study)",
         )
 
     def test_delivery_message_helpers_format_expected_text(self) -> None:
@@ -417,7 +421,7 @@ class GuiLogicTests(unittest.TestCase):
                 DeliveryResult(export_count=3, output_path=Path("/tmp/out.tsv")),
                 0,
             ),
-            "Exported 3 cards to: /tmp/out.tsv",
+            "Exported 3 TSV rows to /tmp/out.tsv.",
         )
         self.assertEqual(
             delivery_complete_message(
@@ -434,7 +438,7 @@ class GuiLogicTests(unittest.TestCase):
                 ),
                 2,
             ),
-            "Exported 3 cards to: /tmp/out.tsv Synced 2 cards to Anki deck 'Lexicon' using note type 'Basic'. Skipped 1 existing notes. Detected 2 duplicate card fronts. Appending folder-based suffixes so each front stays unique.",
+            "Exported 3 TSV rows to /tmp/out.tsv. Added 2 notes to Anki deck 'Lexicon' using note type 'Basic'. Skipped 1 existing note. Detected 2 duplicate card fronts. Appending folder-based suffixes so each front stays unique.",
         )
         self.assertEqual(
             delivery_complete_message(
@@ -477,7 +481,7 @@ class GuiLogicTests(unittest.TestCase):
                 DeliveryResult(export_count=2, output_path=Path("/tmp/out.tsv")),
                 1,
             ),
-            "Exported 2 cards to: /tmp/out.tsv Detected 1 duplicate card fronts. Keeping the first matching note for each front.",
+            "Exported 2 TSV rows to /tmp/out.tsv. Detected 1 duplicate card fronts. Keeping the first matching note for each front.",
         )
         self.assertEqual(
             delivery_complete_message(
@@ -489,7 +493,7 @@ class GuiLogicTests(unittest.TestCase):
                 ),
                 0,
             ),
-            "Exported 3 cards to: /tmp/out.tsv",
+            "Exported 3 TSV rows to /tmp/out.tsv.",
         )
 
     def test_build_export_options_from_values_requires_output_path_when_tsv_is_enabled(

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
-
 from ..models import AnkiNoteTypeInstallResult
-from .connect_client import AnkiConnectError, invoke_anki_connect, unexpected_anki_response_message
+from .configuration import ConfigurationPlan, ConfigurationStep, apply_configuration
+from .connect_client import (
+    AnkiConnectError,
+    invoke_anki_connect,
+    unexpected_anki_response_message,
+    validate_anki_names,
+)
+from .managed_notes import AnkiTransport
 
 OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME = "Term & Definition (Obsidian)"
 OBSIDIAN_DEFINITIONS_MIN_VERSION = 6
@@ -96,12 +100,6 @@ OBSIDIAN_DEFINITIONS_STYLING = """.card {
 """
 
 
-def _validate_string_list(value: object, action: str) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise AnkiConnectError(unexpected_anki_response_message(action))
-    return value
-
-
 def _validate_template_mapping(value: object, action: str) -> dict[str, dict[str, str]]:
     if not isinstance(value, dict):
         raise AnkiConnectError(unexpected_anki_response_message(action))
@@ -117,108 +115,115 @@ def _validate_template_mapping(value: object, action: str) -> dict[str, dict[str
     return normalized
 
 
-def _obsidian_definitions_template_mapping() -> dict[str, dict[str, str]]:
-    return {
-        template["Name"]: {
-            "Front": template["Front"],
-            "Back": template["Back"],
-        }
-        for template in OBSIDIAN_DEFINITIONS_CARD_TEMPLATES
-    }
+def _template_details(template: dict[str, str]) -> str:
+    return f"Front\n{template['Front']}\nBack\n{template['Back']}"
+
+
+def read_note_type_plan(
+    url: str, invoke: AnkiTransport
+) -> ConfigurationPlan[AnkiNoteTypeInstallResult]:
+    name = OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME
+    version = invoke(url, "version", None)
+    if not isinstance(version, int) or version < OBSIDIAN_DEFINITIONS_MIN_VERSION:
+        raise AnkiConnectError(
+            f"Installing the {name} note type requires AnkiConnect 6 or newer. Update the add-on and try again."
+        )
+
+    if name not in validate_anki_names(invoke(url, "modelNames", None), "modelNames"):
+        descriptions = [
+            f"Add template ‘{template['Name']}’\n{_template_details(template)}"
+            for template in OBSIDIAN_DEFINITIONS_CARD_TEMPLATES
+        ]
+        step = ConfigurationStep(
+            "createModel",
+            {
+                "modelName": name,
+                "inOrderFields": list(OBSIDIAN_DEFINITIONS_FIELD_NAMES),
+                "css": OBSIDIAN_DEFINITIONS_STYLING,
+                "isCloze": False,
+                "cardTemplates": [dict(t) for t in OBSIDIAN_DEFINITIONS_CARD_TEMPLATES],
+            },
+            "\n\n".join(
+                [
+                    "Create the note type with Front and Back fields.",
+                    *descriptions,
+                    f"Add CSS\n{OBSIDIAN_DEFINITIONS_STYLING}",
+                ]
+            ),
+            f"Created note type ‘{name}’.",
+        )
+        return ConfigurationPlan(
+            f"Note type ‘{name}’", None, (step,), AnkiNoteTypeInstallResult(name, created=True)
+        )
+
+    params = {"modelName": name}
+    fields = validate_anki_names(invoke(url, "modelFieldNames", params), "modelFieldNames")
+    if not all(field in fields for field in OBSIDIAN_DEFINITIONS_FIELD_NAMES):
+        raise AnkiConnectError(
+            f"The existing Anki note type '{name}' doesn't use the required Front and Back fields. Rename or remove it in Anki, then try the installer again."
+        )
+
+    templates = _validate_template_mapping(invoke(url, "modelTemplates", params), "modelTemplates")
+    styling = invoke(url, "modelStyling", params)
+    if not isinstance(styling, dict) or not isinstance(styling.get("css"), str):
+        raise AnkiConnectError(unexpected_anki_response_message("modelStyling"))
+    css = styling["css"]
+
+    steps = []
+    updates = {}
+    descriptions = []
+    for template in OBSIDIAN_DEFINITIONS_CARD_TEMPLATES:
+        title = template["Name"]
+        current = templates.get(title)
+        desired = {"Front": template["Front"], "Back": template["Back"]}
+        if current is None:
+            steps.append(
+                ConfigurationStep(
+                    "modelTemplateAdd",
+                    {"modelName": name, "template": dict(template)},
+                    f"Add template ‘{title}’\n{_template_details(template)}",
+                    f"Added template ‘{title}’.",
+                )
+            )
+        elif current != desired:
+            updates[title] = desired
+            descriptions.append(
+                f"Replace template ‘{title}’\nCurrent\n{_template_details(current)}\n"
+                f"Proposed\n{_template_details(desired)}"
+            )
+
+    if updates:
+        steps.append(
+            ConfigurationStep(
+                "updateModelTemplates",
+                {"model": {"name": name, "templates": updates}},
+                "\n\n".join(descriptions),
+                f"Updated templates {', '.join(updates)}.",
+            )
+        )
+    if css != OBSIDIAN_DEFINITIONS_STYLING:
+        steps.append(
+            ConfigurationStep(
+                "updateModelStyling",
+                {"model": {"name": name, "css": OBSIDIAN_DEFINITIONS_STYLING}},
+                f"Replace CSS\nCurrent CSS\n{css}\nProposed CSS\n{OBSIDIAN_DEFINITIONS_STYLING}",
+                f"Updated CSS for ‘{name}’.",
+            )
+        )
+    return ConfigurationPlan(
+        f"Note type ‘{name}’ (affects every note using it)",
+        (tuple(fields), templates, css),
+        tuple(steps),
+        AnkiNoteTypeInstallResult(name, created=False, changed=bool(steps)),
+    )
 
 
 def install_obsidian_definitions_note_type(
     anki_connect_url: str,
     *,
-    invoke_anki_connect_fn: Callable[[str, str, dict[str, Any] | None], Any] = invoke_anki_connect,
+    invoke_anki_connect_fn: AnkiTransport = invoke_anki_connect,
+    approved_plan: ConfigurationPlan[AnkiNoteTypeInstallResult] | None = None,
 ) -> AnkiNoteTypeInstallResult:
-    version = invoke_anki_connect_fn(anki_connect_url, "version", None)
-    if not isinstance(version, int) or version < OBSIDIAN_DEFINITIONS_MIN_VERSION:
-        raise AnkiConnectError(
-            f"Installing the {OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME} note type requires AnkiConnect 6 or newer. Update the add-on and try again."
-        )
-
-    model_names = _validate_string_list(
-        invoke_anki_connect_fn(anki_connect_url, "modelNames", None),
-        "modelNames",
-    )
-
-    if OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME not in model_names:
-        invoke_anki_connect_fn(
-            anki_connect_url,
-            "createModel",
-            {
-                "modelName": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME,
-                "inOrderFields": list(OBSIDIAN_DEFINITIONS_FIELD_NAMES),
-                "css": OBSIDIAN_DEFINITIONS_STYLING,
-                "isCloze": False,
-                "cardTemplates": list(OBSIDIAN_DEFINITIONS_CARD_TEMPLATES),
-            },
-        )
-        return AnkiNoteTypeInstallResult(
-            note_type_name=OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME,
-            created=True,
-        )
-
-    field_names = _validate_string_list(
-        invoke_anki_connect_fn(
-            anki_connect_url,
-            "modelFieldNames",
-            {"modelName": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME},
-        ),
-        "modelFieldNames",
-    )
-    missing_fields = [
-        field for field in OBSIDIAN_DEFINITIONS_FIELD_NAMES if field not in field_names
-    ]
-    if missing_fields:
-        raise AnkiConnectError(
-            f"The existing Anki note type '{OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME}' doesn't use the required Front and Back fields. Rename or remove it in Anki, then try the installer again."
-        )
-
-    existing_templates = _validate_template_mapping(
-        invoke_anki_connect_fn(
-            anki_connect_url,
-            "modelTemplates",
-            {"modelName": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME},
-        ),
-        "modelTemplates",
-    )
-    desired_templates = _obsidian_definitions_template_mapping()
-
-    for template in OBSIDIAN_DEFINITIONS_CARD_TEMPLATES:
-        if template["Name"] in existing_templates:
-            continue
-        invoke_anki_connect_fn(
-            anki_connect_url,
-            "modelTemplateAdd",
-            {
-                "modelName": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME,
-                "template": template,
-            },
-        )
-
-    invoke_anki_connect_fn(
-        anki_connect_url,
-        "updateModelTemplates",
-        {
-            "model": {
-                "name": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME,
-                "templates": desired_templates,
-            }
-        },
-    )
-    invoke_anki_connect_fn(
-        anki_connect_url,
-        "updateModelStyling",
-        {
-            "model": {
-                "name": OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME,
-                "css": OBSIDIAN_DEFINITIONS_STYLING,
-            }
-        },
-    )
-    return AnkiNoteTypeInstallResult(
-        note_type_name=OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME,
-        created=False,
+    return apply_configuration(
+        anki_connect_url, invoke_anki_connect_fn, read_note_type_plan, approved_plan
     )

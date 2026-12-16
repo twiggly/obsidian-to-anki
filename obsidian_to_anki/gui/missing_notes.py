@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from typing import TYPE_CHECKING
 
-from ..common import duplicate_handling_from_display
+from ..common import validate_vault_path
 from ..missing_notes import (
     DeletionResult,
     LinkReview,
@@ -18,10 +20,15 @@ from ..missing_notes import (
     source_update_blockers,
     update_suggested_sources,
 )
-from ..models import ExportOptions
+from ..models import ExportError, ExportOptions
+from ..scan_filters import format_scan_exclusions
+from .logic import ExportForm, FormValidationError
 from .state import report_gui_error
 from .tasks import start_missing_note_task
 from .widgets import attach_tooltip
+
+if TYPE_CHECKING:
+    from .interfaces import FormInputs, ReviewButtonHost, ReviewHost
 
 try:
     import tkinter as tk
@@ -30,28 +37,23 @@ except ImportError:
     tk = ttk = filedialog = messagebox = None
 
 
-def review_options(app: object) -> ExportOptions:
-    tags = app.get_selected_tags_from_listbox()
+def review_options(app: FormInputs) -> ExportOptions:
+    """Link only sources that would pass the current export scan."""
+    return replace(ExportForm.from_app(app), write_tsv=False, sync_to_anki=True).build_options()
+
+
+def missing_source_options(app: FormInputs) -> ExportOptions:
+    # Missing sources are checked across the entire vault, even with stale scan filters.
     return ExportOptions(
-        vault_path=Path(app.vault_var.get()).expanduser().resolve(),
-        target_tag=tags[0] if tags else "",
-        additional_target_tags=tuple(tags[1:]),
-        include_folders=tuple(app.get_folder_filters_from_listbox()),
-        html_output=app.html_var.get(),
-        italicize_quoted_text=app.quoted_italic_var.get(),
-        flatten_note_links=app.flatten_note_links_var.get(),
-        duplicate_handling=duplicate_handling_from_display(app.duplicate_handling_var.get()),
-        sync_to_anki=app.sync_to_anki_var.get(),
-        anki_connect_url=app.anki_connect_url_var.get(),
-        anki_deck=app.anki_deck_var.get(),
-        anki_note_type=app.anki_note_type_var.get(),
-        anki_front_field=app.anki_front_field_var.get(),
-        anki_back_field=app.anki_back_field_var.get(),
-        anki_existing_notes=app.anki_existing_notes_var.get(),
+        vault_path=validate_vault_path(Path(app.vault_var.get().strip())),
+        sync_to_anki=True,
+        anki_connect_url=app.anki_connect_url_var.get().strip(),
+        anki_deck=app.anki_deck_var.get().strip(),
+        anki_note_type=app.anki_note_type_var.get().strip(),
     )
 
 
-def sync_review_button_state(app: object) -> None:
+def sync_review_button_state(app: ReviewButtonHost) -> None:
     button = getattr(app, "review_missing_notes_button", None)
     if button is None:
         return
@@ -66,7 +68,8 @@ def sync_review_button_state(app: object) -> None:
 
 
 def deletion_confirmation_text(review: MissingReview, ids: Sequence[int]) -> str:
-    entries = [entry for entry in review.entries if entry.record.note_id in ids]
+    selected = set(ids)
+    entries = [entry for entry in review.entries if entry.record.note_id in selected]
     count = sum(len(entry.note.cards) for entry in entries if entry.note is not None)
     lines = [
         f"Delete {len(entries)} Anki notes and all {count} associated cards?",
@@ -123,8 +126,9 @@ def confirm_deletion(parent: object, review: MissingReview, ids: Sequence[int]) 
     text.configure(state="disabled")
     typed = tk.StringVar()
     acknowledged = tk.BooleanVar(value=False)
+    selected = set(ids)
     has_possible_moves = any(
-        entry.source_candidates for entry in review.entries if entry.record.note_id in ids
+        entry.source_candidates for entry in review.entries if entry.record.note_id in selected
     )
     if review.all_missing:
         ttk.Label(
@@ -326,16 +330,30 @@ def confirm_source_updates(
     return result
 
 
-def open_missing_notes(app: object) -> None:
-    if app.is_busy or not app.vault_var.get().strip() or not app.sync_to_anki_var.get():
+def open_missing_notes(app: ReviewHost) -> None:
+    if (
+        app._closing
+        or app.is_busy
+        or not app.vault_var.get().strip()
+        or not app.sync_to_anki_var.get()
+    ):
         return
-    app._missing_review_dialog = MissingNotesDialog(app, review_options(app))
+    try:
+        options = missing_source_options(app)
+    except ExportError as exc:
+        messagebox.showerror("Invalid vault", str(exc), parent=app.root)
+        return
+    # A late combobox refresh would write traced variables and close the review.
+    app.cancel_anki_connection_refresh()
+    app.anki.invalidate()
+    app._missing_review_dialog = MissingNotesDialog(app, options)
 
 
 class MissingNotesDialog:
-    def __init__(self, app: object, options: ExportOptions) -> None:
+    def __init__(self, app: ReviewHost, options: ExportOptions) -> None:
         self.app = app
         self.options = options
+        self.missing_options = options
         self.closed = False
         self.busy = False
         self.writing = False
@@ -428,7 +446,7 @@ class MissingNotesDialog:
     def _current(self, generation: int) -> bool:
         return (
             not self.closed
-            and not getattr(self.app, "_closing", False)
+            and (self.writing or not getattr(self.app, "_closing", False))
             and generation == self.generation
             and not self.cancelled.is_set()
         )
@@ -453,7 +471,7 @@ class MissingNotesDialog:
         self.window.destroy()
 
     def _run(self, operation: Callable[[], object], done: Callable, *, writing=False) -> None:
-        if self.busy or self.closed:
+        if self.busy or self.closed or self.app._closing:
             return
         self.generation += 1
         generation = self.generation
@@ -493,7 +511,16 @@ class MissingNotesDialog:
     def switch_mode(self) -> None:
         if self.busy:
             return
-        self.mode = "link" if self.mode == "missing" else "missing"
+        if self.mode == "missing":
+            try:
+                self.options = review_options(self.app)
+            except FormValidationError as exc:
+                messagebox.showerror(exc.title, exc.message, parent=self.window)
+                return
+            self.mode = "link"
+        else:
+            self.mode = "missing"
+            self.options = self.missing_options
         self.review = None
         self.refresh()
 
@@ -510,7 +537,7 @@ class MissingNotesDialog:
                 "Filters do not imply deletion."
             )
             for entry in review.entries:
-                if entry.reason == "Source file exists":
+                if not entry.visible:
                     continue
                 self.tree.insert(
                     "",
@@ -560,6 +587,10 @@ class MissingNotesDialog:
                 f"{len(review.candidates)} linkable notes; {review.unmatched_count} sources not "
                 "offered (already tracked, unmatched, or ambiguous). Sync differing content first."
             )
+            if review.excluded_paths:
+                self.app.log(format_scan_exclusions(review.excluded_paths))
+                summary = format_scan_exclusions(review.excluded_paths, summary_only=True)
+                self.status.set(f"{self.status.get()} {summary}")
         self.app.status_var.set("Missing-note review ready.")
         self.app.log(self.status.get())
 
@@ -636,7 +667,10 @@ class MissingNotesDialog:
                 )
         text = source_details
         if len(ids) > 1 and isinstance(self.review, MissingReview):
-            selected = [entry for entry in self.review.entries if str(entry.record.note_id) in ids]
+            selected_ids = set(ids)
+            selected = [
+                entry for entry in self.review.entries if str(entry.record.note_id) in selected_ids
+            ]
             blockers = source_update_blockers(selected)
             lines = [
                 "Bulk updating is unavailable. Resolve these notes individually or change "
@@ -711,6 +745,8 @@ class MissingNotesDialog:
         message = f"Verified deletion of {len(result.deleted_ids)} Anki notes."
         if result.unresolved_ids:
             message += f" {len(result.unresolved_ids)} notes have an unresolved deletion outcome."
+        if result.not_attempted_ids:
+            message += f" {len(result.not_attempted_ids)} deletions were not attempted."
         self._completed(message)
         if result.warnings:
             warning = "\n".join(result.warnings)
@@ -720,7 +756,7 @@ class MissingNotesDialog:
     def locate(self) -> None:
         if self.closed or self.busy or not isinstance(self.review, MissingReview):
             return
-        selected = self.tree.selection()
+        selected = set(self.tree.selection())
         if not selected:
             return
         review = self.review
@@ -778,11 +814,13 @@ class MissingNotesDialog:
             return 1
 
         def completed(count: int) -> None:
-            for entry, path in mappings:
-                self.app.log(
+            self.app.log(
+                "\n".join(
                     f"Updated source for '{entry.record.front}' (note {entry.record.note_id}): "
                     f"{entry.record.source} -> {path}"
+                    for entry, path in mappings
                 )
+            )
             noun = "binding" if count == 1 else "bindings"
             self._completed(f"Updated {count} local source {noun}.")
 

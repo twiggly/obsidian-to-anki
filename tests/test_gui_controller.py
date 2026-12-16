@@ -7,7 +7,8 @@ from unittest import mock
 from obsidian_to_anki.anki.sync import OBSIDIAN_DEFINITIONS_NOTE_TYPE_NAME
 from obsidian_to_anki.gui import ExporterApp, tasks
 from obsidian_to_anki.gui import app as gui
-from obsidian_to_anki.gui.logic import FormValidationError
+from obsidian_to_anki.gui.bootstrap import initialize_runtime_state
+from obsidian_to_anki.gui.refresh import RefreshRequest
 from obsidian_to_anki.models import (
     AnkiCatalog,
     AnkiDeckSettingsResult,
@@ -21,6 +22,7 @@ from obsidian_to_anki.models import (
     NoteCard,
     ScanResult,
 )
+from obsidian_to_anki.scanner_engine import scan_cards
 
 
 class FakeVar:
@@ -114,13 +116,13 @@ def build_scan_result() -> ScanResult:
 
 def build_controller() -> ExporterApp:
     app = ExporterApp.__new__(ExporterApp)
+    initialize_runtime_state(app)
     app.root = FakeRoot()
     app.vault_var = FakeVar("/tmp/vault")
     app.output_var = FakeVar("/tmp/out.tsv")
     app.write_tsv_var = FakeVar(True)
     app.tag_var = FakeVar("definition")
     app.html_var = FakeVar(False)
-    app.skip_empty_var = FakeVar(False)
     app.quoted_italic_var = FakeVar(False)
     app.flatten_note_links_var = FakeVar(True)
     app.duplicate_handling_var = FakeVar("error")
@@ -135,7 +137,6 @@ def build_controller() -> ExporterApp:
     app.anki_connection_var = FakeVar("Sync off")
     app.status_var = FakeVar("")
     app.status_details_var = FakeVar("Show Details")
-    app.status_details_visible = False
     app.preview_button = FakeButton()
     app.reset_button = FakeButton()
     app.output_entry = FakeButton()
@@ -148,7 +149,6 @@ def build_controller() -> ExporterApp:
     app.anki_connection_indicator = FakeButton()
     app.tag_combobox = FakeCombobox("definition")
     app.selected_tags_container = mock.Mock()
-    app.selected_tag_remove_buttons = []
     app.selected_tags = ["definition"]
     app.anki_deck_combobox = FakeCombobox("Default")
     app.anki_note_type_combobox = FakeCombobox("Basic")
@@ -157,29 +157,10 @@ def build_controller() -> ExporterApp:
     app.anki_existing_notes_combobox = FakeCombobox("skip")
     app.anki_connect_url_entry = FakeButton()
     app.folder_filters_container = mock.Mock()
-    app.folder_filter_remove_buttons = []
-    app.folder_filters = []
     app.get_folder_filters_from_listbox = mock.Mock(return_value=[])
     app.get_selected_tags_from_listbox = mock.Mock(return_value=["definition"])
     app.log = mock.Mock()
     app.begin_delivery = mock.Mock()
-    app.is_busy = False
-    app._closing = False
-    app._anki_refresh_sequence = 0
-    app._anki_refresh_requests = {}
-    app._anki_refresh_url = None
-    app._anki_refresh_note_type = None
-    app._anki_catalog_loading = False
-    app._anki_connection_check_loading = False
-    app._anki_field_loading = False
-    app._last_loaded_anki_url = None
-    app._last_loaded_anki_note_type = None
-    app._pending_anki_catalog_url = None
-    app._pending_anki_field_key = None
-    app._anki_note_type_install_loading = False
-    app._anki_deck_settings_loading = False
-    app._anki_refresh_after_id = None
-    app._anki_poll_after_id = None
     return app
 
 
@@ -335,24 +316,21 @@ class GuiControllerTests(unittest.TestCase):
         app = build_controller()
         app.write_tsv_var = FakeVar(False)
 
-        with mock.patch.object(
-            gui, "build_export_options_from_values", return_value=mock.Mock()
-        ) as builder:
-            ExporterApp.build_options_from_form(app)
-
-        self.assertEqual(builder.call_args.kwargs["write_tsv"], False)
-        self.assertEqual(builder.call_args.kwargs["flatten_note_links"], True)
+        app.sync_to_anki_var.set(True)
+        with TemporaryDirectory() as directory:
+            app.vault_var.set(directory)
+            options = app.build_options_from_form()
+        self.assertIsNone(options.output_path)
+        self.assertTrue(options.flatten_note_links)
 
     def test_build_options_from_form_passes_flatten_note_links_toggle(self) -> None:
         app = build_controller()
         app.flatten_note_links_var = FakeVar(False)
-
-        with mock.patch.object(
-            gui, "build_export_options_from_values", return_value=mock.Mock()
-        ) as builder:
-            ExporterApp.build_options_from_form(app)
-
-        self.assertEqual(builder.call_args.kwargs["flatten_note_links"], False)
+        with TemporaryDirectory() as directory:
+            app.vault_var.set(directory)
+            app.output_var.set(str(Path(directory) / "notes.tsv"))
+            options = app.build_options_from_form()
+        self.assertFalse(options.flatten_note_links)
 
     def test_sync_status_details_visibility_hides_log_by_default(self) -> None:
         app = build_controller()
@@ -384,10 +362,9 @@ class GuiControllerTests(unittest.TestCase):
 
             ExporterApp.reset_settings(app)
 
-        messagebox_mock.askyesno.assert_called_once_with(
-            "Reset settings",
-            "Reset the app back to its default settings?",
-        )
+        messagebox_mock.askyesno.assert_called_once()
+        self.assertIn("Delete the saved settings file", messagebox_mock.askyesno.call_args.args[1])
+        self.assertEqual(messagebox_mock.askyesno.call_args.kwargs["default"], "no")
         delete_gui_settings.assert_called_once_with()
         app.apply_default_settings.assert_called_once_with()
         app.log.assert_called_with("Settings reset to defaults.")
@@ -497,16 +474,8 @@ class GuiControllerTests(unittest.TestCase):
     def test_build_options_from_form_shows_validation_error(self) -> None:
         app = build_controller()
 
-        with (
-            mock.patch.object(
-                gui,
-                "build_export_options_from_values",
-                side_effect=FormValidationError(
-                    "Missing vault", "Choose an Obsidian vault folder."
-                ),
-            ),
-            mock.patch.object(gui, "messagebox", mock.Mock()) as messagebox_mock,
-        ):
+        app.vault_var.set(" ")
+        with mock.patch.object(gui, "messagebox") as messagebox_mock:
             result = ExporterApp.build_options_from_form(app)
 
         self.assertIsNone(result)
@@ -533,11 +502,11 @@ class GuiControllerTests(unittest.TestCase):
         self.assertFalse(app.is_busy)
         self.assertEqual(
             app.status_var.get(),
-            "Preview ready. Showing the first 1 of 1 matching cards.",
+            "Preview ready. Showing 1 matching note.",
         )
         self.assertEqual(
             app.log.call_args_list[0].args[0],
-            "Preview ready. Showing the first 1 of 1 matching cards.",
+            "Preview ready. Showing 1 matching note.",
         )
         self.assertEqual(app.log.call_args_list[1].args[0], "Timing: scan 1.50s")
         self.assertEqual(app.log.call_args_list[2].args[0], "Detected 1 duplicate fronts.")
@@ -547,6 +516,26 @@ class GuiControllerTests(unittest.TestCase):
         callback = show_preview_dialog.call_args.kwargs["on_confirm"]
         callback()
         app.begin_delivery.assert_called_once_with(options, scan_result, None)
+
+    def test_preview_duplicate_warning_uses_the_actual_nested_suffixes(self) -> None:
+        app = build_controller()
+        with TemporaryDirectory() as directory:
+            vault = Path(directory)
+            for name in ("Words/A/Term.md", "Words/B/term.md"):
+                path = vault / name
+                path.parent.mkdir(parents=True)
+                path.write_text("meaning\n#definition", encoding="utf-8")
+            options = ExportOptions(vault, duplicate_handling="suffix")
+            result = scan_cards(options)
+
+        with (
+            mock.patch.object(gui, "messagebox") as messagebox_mock,
+            mock.patch.object(gui, "show_preview_dialog"),
+        ):
+            ExporterApp.finish_preview_success(app, options, result)
+
+        warning = messagebox_mock.showwarning.call_args.args[1]
+        self.assertIn("Will become: Term (Words/A), term (Words/B)", warning)
 
     def test_finish_preview_success_passes_anki_preflight_summary_to_dialog(self) -> None:
         app = build_controller()
@@ -653,17 +642,20 @@ class GuiControllerTests(unittest.TestCase):
     def test_install_obsidian_definitions_note_type_starts_background_install(self) -> None:
         app = build_controller()
 
-        with mock.patch.object(gui, "start_anki_note_type_install") as start_anki_note_type_install:
+        with (
+            mock.patch.object(gui, "start_configuration_review") as review,
+            mock.patch.object(gui, "confirm_configuration_changes", return_value=True) as confirm,
+            mock.patch.object(gui, "start_anki_note_type_install") as start_anki_note_type_install,
+        ):
             ExporterApp.install_obsidian_definitions_note_type(app)
+            self.assertTrue(app.is_busy)
+            start_anki_note_type_install.assert_not_called()
+            plan = mock.Mock()
+            review.call_args.args[2](plan)
 
         self.assertTrue(app.is_busy)
-        self.assertEqual(
-            app.status_var.get(), "Installing the Term & Definition (Obsidian) note type…"
-        )
-        self.assertEqual(
-            app.log.call_args_list[0].args[0],
-            "Installing or updating the Term & Definition (Obsidian) note type in Anki.",
-        )
+        confirm.assert_called_once_with(app.root, plan.details)
+        self.assertIs(start_anki_note_type_install.call_args.kwargs["approved_plan"], plan)
         args = start_anki_note_type_install.call_args.args
         self.assertIs(args[0], app.root)
         self.assertEqual(args[1], "http://127.0.0.1:8765")
@@ -679,20 +671,18 @@ class GuiControllerTests(unittest.TestCase):
             mock.patch.object(
                 gui, "start_anki_deck_settings_update"
             ) as start_anki_deck_settings_update,
-            mock.patch.object(gui, "messagebox", mock.Mock()) as messagebox_mock,
+            mock.patch.object(gui, "start_configuration_review") as review,
+            mock.patch.object(gui, "confirm_configuration_changes", return_value=True) as confirm,
         ):
-            messagebox_mock.askyesno.return_value = True
             ExporterApp.apply_recommended_deck_settings(app)
+            self.assertTrue(app.is_busy)
+            start_anki_deck_settings_update.assert_not_called()
+            plan = mock.Mock()
+            review.call_args.args[2](plan)
 
         self.assertTrue(app.is_busy)
-        self.assertEqual(
-            app.status_var.get(), "Applying the recommended deck settings to 'Default'…"
-        )
-        self.assertEqual(
-            app.log.call_args_list[0].args[0],
-            "Applying the recommended deck settings to 'Default' in Anki.",
-        )
-        messagebox_mock.askyesno.assert_called_once()
+        confirm.assert_called_once_with(app.root, plan.details)
+        self.assertIs(start_anki_deck_settings_update.call_args.kwargs["approved_plan"], plan)
         args = start_anki_deck_settings_update.call_args.args
         self.assertIs(args[0], app.root)
         self.assertEqual(args[1], "http://127.0.0.1:8765")
@@ -709,10 +699,11 @@ class GuiControllerTests(unittest.TestCase):
             mock.patch.object(
                 gui, "start_anki_deck_settings_update"
             ) as start_anki_deck_settings_update,
-            mock.patch.object(gui, "messagebox", mock.Mock()) as messagebox_mock,
+            mock.patch.object(gui, "start_configuration_review") as review,
+            mock.patch.object(gui, "confirm_configuration_changes", return_value=False),
         ):
-            messagebox_mock.askyesno.return_value = False
             ExporterApp.apply_recommended_deck_settings(app)
+            review.call_args.args[2](mock.Mock())
 
         self.assertFalse(app.is_busy)
         start_anki_deck_settings_update.assert_not_called()
@@ -785,7 +776,7 @@ class GuiControllerTests(unittest.TestCase):
         app.sync_to_anki_var = FakeVar(True)
 
         ExporterApp.schedule_anki_connection_refresh(app)
-        first_after_id = app._anki_refresh_after_id
+        first_after_id = app.anki.focus_timer
         ExporterApp.schedule_anki_connection_refresh(app)
 
         self.assertEqual(app.root.after_calls[0][0], gui.ANKI_FOCUS_REFRESH_DELAY_MS)
@@ -819,7 +810,7 @@ class GuiControllerTests(unittest.TestCase):
         ExporterApp.start_anki_connection_polling(app)
 
         self.assertEqual(app.root.after_calls[0][0], gui.ANKI_POLL_REFRESH_INTERVAL_MS)
-        self.assertEqual(app._anki_poll_after_id, "after-1")
+        self.assertEqual(app.anki.poll_timer, "after-1")
 
     def test_sync_anki_option_state_starts_polling_when_enabled(self) -> None:
         app = build_controller()
@@ -846,7 +837,7 @@ class GuiControllerTests(unittest.TestCase):
     def test_finish_anki_catalog_refresh_success_populates_comboboxes(self) -> None:
         app = build_controller()
         app.sync_to_anki_var = FakeVar(True)
-        app._pending_anki_catalog_url = "http://127.0.0.1:8765"
+        app.anki.catalog.begin("http://127.0.0.1:8765")
         catalog = AnkiCatalog(
             deck_names=("Default", "Obsidian"),
             note_type_names=("Basic", "Cloze"),
@@ -867,7 +858,7 @@ class GuiControllerTests(unittest.TestCase):
     def test_finish_anki_catalog_refresh_success_is_quiet_when_requested(self) -> None:
         app = build_controller()
         app.sync_to_anki_var = FakeVar(True)
-        app._pending_anki_catalog_url = "http://127.0.0.1:8765"
+        app.anki.catalog.begin("http://127.0.0.1:8765")
         app.status_var = FakeVar("Existing status")
         catalog = AnkiCatalog(
             deck_names=("Default", "Obsidian"),
@@ -886,8 +877,8 @@ class GuiControllerTests(unittest.TestCase):
 
     def test_finish_anki_catalog_refresh_error_is_quiet_when_requested(self) -> None:
         app = build_controller()
-        app._last_loaded_anki_url = "http://127.0.0.1:8765"
-        app._last_loaded_anki_note_type = "Basic"
+        app.anki.catalog.loaded = RefreshRequest("http://127.0.0.1:8765")
+        app.anki.fields.loaded = RefreshRequest("http://127.0.0.1:8765", "Basic")
         app.status_var = FakeVar("Existing status")
 
         with mock.patch.object(gui, "messagebox", mock.Mock()) as messagebox_mock:
@@ -896,15 +887,15 @@ class GuiControllerTests(unittest.TestCase):
         self.assertEqual(app.status_var.get(), "Existing status")
         app.log.assert_not_called()
         self.assertEqual(app.anki_connection_var.get(), "Connection failed")
-        self.assertIsNone(app._last_loaded_anki_url)
-        self.assertIsNone(app._last_loaded_anki_note_type)
+        self.assertIsNone(app.anki.catalog.loaded)
+        self.assertIsNone(app.anki.fields.loaded)
         messagebox_mock.showerror.assert_not_called()
 
     def test_finish_anki_connection_check_success_triggers_quiet_catalog_refresh_when_catalog_is_stale(
         self,
     ) -> None:
         app = build_controller()
-        app._last_loaded_anki_url = None
+        app.anki.catalog.loaded = None
         app.refresh_anki_catalog = mock.Mock()
 
         ExporterApp.finish_anki_connection_check_success(app, "http://127.0.0.1:8765", quiet=True)
@@ -914,8 +905,8 @@ class GuiControllerTests(unittest.TestCase):
 
     def test_finish_anki_connection_check_error_is_quiet_when_requested(self) -> None:
         app = build_controller()
-        app._last_loaded_anki_url = "http://127.0.0.1:8765"
-        app._last_loaded_anki_note_type = "Basic"
+        app.anki.catalog.loaded = RefreshRequest("http://127.0.0.1:8765")
+        app.anki.fields.loaded = RefreshRequest("http://127.0.0.1:8765", "Basic")
         app.status_var = FakeVar("Existing status")
 
         with mock.patch.object(gui, "messagebox", mock.Mock()) as messagebox_mock:
@@ -924,13 +915,13 @@ class GuiControllerTests(unittest.TestCase):
         self.assertEqual(app.status_var.get(), "Existing status")
         app.log.assert_not_called()
         self.assertEqual(app.anki_connection_var.get(), "Connection failed")
-        self.assertIsNone(app._last_loaded_anki_url)
-        self.assertIsNone(app._last_loaded_anki_note_type)
+        self.assertIsNone(app.anki.catalog.loaded)
+        self.assertIsNone(app.anki.fields.loaded)
         messagebox_mock.showerror.assert_not_called()
 
     def test_finish_anki_field_refresh_success_populates_field_comboboxes(self) -> None:
         app = build_controller()
-        app._pending_anki_field_key = ("http://127.0.0.1:8765", "Basic")
+        app.anki.fields.begin("http://127.0.0.1:8765", "Basic")
         field_catalog = AnkiFieldCatalog(
             note_type_name="Basic", field_names=("Front", "Back", "Tags")
         )
@@ -1013,6 +1004,41 @@ class GuiControllerTests(unittest.TestCase):
             "Deck settings failed",
         )
 
+    def test_declined_additions_show_a_warning_alongside_the_committed_export(self):
+        app = build_controller()
+        options = ExportOptions(Path("/tmp/vault"), Path("/tmp/out.tsv"), sync_to_anki=True)
+        result = DeliveryResult(
+            export_count=2,
+            output_path=options.output_path,
+            sync_result=AnkiSyncResult(1, 0, "Default", "Basic", rejected_fronts=("Term",)),
+        )
+        with mock.patch.object(gui, "messagebox") as dialogs:
+            ExporterApp.finish_delivery_success(app, options, build_scan_result(), result)
+        dialogs.showinfo.assert_not_called()
+        dialogs.showwarning.assert_called_once_with("Anki sync incomplete", app.status_var.get())
+        self.assertIn("/tmp/out.tsv", app.status_var.get())
+        self.assertIn("Anki declined", app.status_var.get())
+
+    def test_conflicting_update_warns_instead_of_showing_success(self):
+        app = build_controller()
+        options = ExportOptions(Path("/tmp/vault"), sync_to_anki=True, anki_existing_notes="update")
+        result = DeliveryResult(
+            sync_result=AnkiSyncResult(
+                0,
+                1,
+                "Default",
+                "Basic",
+                skipped_fronts=("Term",),
+                conflict_fronts=("Term",),
+                tracking_warnings=("Source conflict for note 101.",),
+            )
+        )
+        with mock.patch.object(gui, "messagebox") as dialogs:
+            ExporterApp.finish_delivery_success(app, options, build_scan_result(), result)
+        dialogs.showinfo.assert_not_called()
+        dialogs.showwarning.assert_called_once_with("Anki sync incomplete", app.status_var.get())
+        self.assertIn("Source conflict for note 101", app.status_var.get())
+
     def test_finish_delivery_success_updates_status_and_shows_completion(self) -> None:
         app = build_controller()
         options = ExportOptions(
@@ -1042,25 +1068,25 @@ class GuiControllerTests(unittest.TestCase):
         self.assertFalse(app.is_busy)
         self.assertEqual(
             app.status_var.get(),
-            "Exported 2 cards to: /tmp/out.tsv Synced 1 cards to Anki deck 'Default' using note type 'Basic'. Detected 1 duplicate card fronts. Appending folder-based suffixes so each front stays unique.",
+            "Exported 2 TSV rows to /tmp/out.tsv. Added 1 note to Anki deck 'Default' using note type 'Basic'. Detected 1 duplicate card fronts. Appending folder-based suffixes so each front stays unique.",
         )
         self.assertEqual(
             app.log.call_args_list[0],
             mock.call(
-                "Exported 2 cards to: /tmp/out.tsv Synced 1 cards to Anki deck 'Default' using note type 'Basic'. Detected 1 duplicate card fronts. Appending folder-based suffixes so each front stays unique."
+                "Exported 2 TSV rows to /tmp/out.tsv. Added 1 note to Anki deck 'Default' using note type 'Basic'. Detected 1 duplicate card fronts. Appending folder-based suffixes so each front stays unique."
             ),
         )
         self.assertEqual(
             app.log.call_args_list[1],
-            mock.call("Timing: scan 1.50s, export 0.25s, sync 0.00s, total 1.75s"),
+            mock.call("Timing: scan 1.50s, export 0.25s, sync 1.50s, delivery total 1.75s"),
         )
         self.assertEqual(
             app.log.call_args_list[2],
-            mock.call("Anki sync: validate 0.00s, check duplicates 0.00s, write changes 0.00s"),
+            mock.call("Anki sync: preflight 0.00s, writes 0.00s, tracking 0.00s"),
         )
-        self.assertEqual(app.log.call_args_list[3], mock.call("Duplicate fronts detected:"))
-        self.assertEqual(app.log.call_args_list[4], mock.call("- Term"))
+        self.assertEqual(app.log.call_count, 4)
+        self.assertEqual(app.log.call_args_list[3], mock.call("Duplicate fronts detected:\n- Term"))
         messagebox_mock.showinfo.assert_called_once_with(
             "Export complete",
-            "Exported 2 cards to: /tmp/out.tsv Synced 1 cards to Anki deck 'Default' using note type 'Basic'. Detected 1 duplicate card fronts. Appending folder-based suffixes so each front stays unique.",
+            "Exported 2 TSV rows to /tmp/out.tsv. Added 1 note to Anki deck 'Default' using note type 'Basic'. Detected 1 duplicate card fronts. Appending folder-based suffixes so each front stays unique.",
         )

@@ -4,7 +4,7 @@ import re
 
 from .common import (
     HTML_COMMENT_PATTERN,
-    INLINE_TAG_PATTERN,
+    inline_tag_spans,
     mask_code_regions,
     mask_markdown_link_destinations,
     mask_obsidian_wikilink_targets,
@@ -50,20 +50,28 @@ def _flatten_obsidian_wikilinks(text: str) -> str:
     return OBSIDIAN_WIKILINK_PATTERN.sub(replace, text)
 
 
-def clean_body(body: str, *, flatten_note_links: bool = True) -> str:
-    cleaned = normalize_newlines(body)
-    cleaned = HTML_COMMENT_PATTERN.sub("", cleaned)
+def _remove_inline_tags(text: str) -> str:
+    pieces = []
+    cursor = 0
+    for start, end in inline_tag_spans(text):
+        pieces.append(text[cursor:start])
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
-    masked_code = mask_code_regions(cleaned)
+
+def clean_body(body: str, *, flatten_note_links: bool = True) -> str:
+    masked_code = mask_code_regions(normalize_newlines(body))
+    text = HTML_COMMENT_PATTERN.sub("", masked_code.text)
     if flatten_note_links:
-        text = _remove_obsidian_embeds(masked_code.text)
+        text = _remove_obsidian_embeds(text)
         text = _flatten_obsidian_wikilinks(text)
         text = _flatten_markdown_links(text)
-        text = INLINE_TAG_PATTERN.sub("", text)
     else:
-        masked_links = mask_markdown_link_destinations(masked_code.text)
+        masked_links = mask_markdown_link_destinations(text)
         masked_wikilinks = mask_obsidian_wikilink_targets(masked_links.text)
-        text = INLINE_TAG_PATTERN.sub("", masked_wikilinks.text)
+        text = masked_wikilinks.text
+    text = _remove_inline_tags(text)
     lines = [line.rstrip() for line in text.splitlines()]
     text = "\n".join(lines)
     text = re.sub(r"[ \t]+\n", "\n", text)

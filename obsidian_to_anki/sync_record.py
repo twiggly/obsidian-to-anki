@@ -3,15 +3,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from .models import ExportError
+from .scan_filters import is_regular_source
 
 DEFAULT_SYNC_RECORD_PATH = Path.home() / ".obsidian-to-anki-sync.json"
 
@@ -58,6 +59,8 @@ class NoteWriteReceipt:
     note_id: int
     operation: str
     fields: tuple[tuple[str, str], ...] = ()
+    prior_fingerprint: str | None = None
+    expected_fingerprint: str | None = None
 
 
 def confirmed_now() -> str:
@@ -82,17 +85,15 @@ def validate_relative_source(source: str) -> None:
         raise SyncRecordError("The sync record contains an unsafe source path.")
 
 
-def source_state(vault: Path, source: str) -> str:
+type SourceState = Literal["present", "unsupported", "missing"]
+
+
+def source_state(vault: Path, source: str) -> SourceState:
     """Only ENOENT establishes absence; symlinks and non-files are not deletion evidence."""
     validate_relative_source(source)
-    current = vault
+    current = vault / source
     try:
-        for part in PurePosixPath(source).parts:
-            current /= part
-            info = current.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                return "unsupported"
-        if not stat.S_ISREG(info.st_mode):
+        if not is_regular_source(current, vault=vault):
             return "unsupported"
         with current.open("rb") as stream:
             stream.read(1)

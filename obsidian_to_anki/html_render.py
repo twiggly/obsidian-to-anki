@@ -15,6 +15,7 @@ from .common import (
     QUOTED_ITALIC_PATTERN,
     TRAILING_PART_OF_SPEECH_QUALIFIER_PATTERN,
     make_placeholder,
+    unmask_placeholders,
 )
 
 
@@ -23,7 +24,7 @@ def markdownish_to_html(text: str, italicize_quoted_text: bool = False) -> str:
     if not text:
         return ""
 
-    block_token = uuid.uuid4().hex
+    block_token = uuid.uuid4().hex if "```" in text or "~~~" in text else ""
     code_blocks: list[str] = []
 
     def block_placeholder(index: int) -> str:
@@ -31,11 +32,12 @@ def markdownish_to_html(text: str, italicize_quoted_text: bool = False) -> str:
 
     def stash_code_block(match: re.Match[str]) -> str:
         placeholder = block_placeholder(len(code_blocks))
-        code_content = match.group(3)
+        code_content = match.group(3).removesuffix("\n")
         code_blocks.append(f"<pre><code>{html.escape(code_content)}</code></pre>")
         return f"{match.group(1)}{placeholder}"
 
-    text = FENCED_BLOCK_PATTERN.sub(stash_code_block, text)
+    if block_token:
+        text = FENCED_BLOCK_PATTERN.sub(stash_code_block, text)
 
     paragraphs: list[str] = []
     block_placeholders = {block_placeholder(index) for index in range(len(code_blocks))}
@@ -100,11 +102,7 @@ def markdownish_to_html(text: str, italicize_quoted_text: bool = False) -> str:
 
     flush_current_dictionary_entry()
 
-    output = "\n".join(paragraphs)
-    for index, code_html in enumerate(code_blocks):
-        output = output.replace(block_placeholder(index), code_html)
-
-    return output
+    return unmask_placeholders("\n".join(paragraphs), "BLOCK", code_blocks, block_token)
 
 
 def render_inline_text(text: str, italicize_quoted_text: bool = False) -> str:
@@ -166,10 +164,6 @@ def dictionary_entry_ranges(lines: Sequence[str]) -> list[tuple[int, int]] | Non
     for index in range(1, len(lines)):
         if not is_part_of_speech_label(lines[index]):
             continue
-        if index + 1 >= len(lines):
-            continue
-        if LIST_ITEM_PATTERN.match(lines[index + 1]):
-            continue
         entry_boundaries.append(index)
 
     entry_boundaries.append(len(lines))
@@ -198,7 +192,7 @@ def render_dictionary_entries(
 def render_dictionary_entry(
     lines: Sequence[str], italicize_quoted_text: bool = False
 ) -> str | None:
-    if len(lines) < 2:
+    if not lines:
         return None
 
     part_of_speech = lines[0].strip()
@@ -228,10 +222,10 @@ def render_dictionary_entry_blocks(
             continue
         entry_parts.extend(body_segments)
 
-    if not entry_parts:
-        return None
-
     pos_html = render_inline_text(part_of_speech, italicize_quoted_text=italicize_quoted_text)
+    if not entry_parts:
+        return f"<div>{pos_html}</div>"
+
     return f'<div class="dictionary-entry"><div class="pos">{pos_html}</div>{"".join(entry_parts)}</div>'
 
 
@@ -251,14 +245,11 @@ def normalize_part_of_speech_label(label: str) -> str:
 
 
 def inline_formatting(text: str, italicize_quoted_text: bool = False) -> str:
-    span_token = uuid.uuid4().hex
+    span_token = uuid.uuid4().hex if "`" in text else ""
     code_spans: list[str] = []
 
-    def span_placeholder(index: int) -> str:
-        return make_placeholder("SPAN", span_token, index)
-
     def stash_code_span(match: re.Match[str]) -> str:
-        placeholder = span_placeholder(len(code_spans))
+        placeholder = make_placeholder("SPAN", span_token, len(code_spans))
         content = match.group(0)[1:-1]
         code_spans.append(f"<code>{content}</code>")
         return placeholder
@@ -272,13 +263,11 @@ def inline_formatting(text: str, italicize_quoted_text: bool = False) -> str:
             raise ValueError("quoted italic pattern did not capture expected text")
         return f"<em>“{curly}”</em>"
 
-    text = INLINE_CODE_PATTERN.sub(stash_code_span, text)
+    if span_token:
+        text = INLINE_CODE_PATTERN.sub(stash_code_span, text)
     if italicize_quoted_text:
         text = QUOTED_ITALIC_PATTERN.sub(italicize_quotes, text)
     text = BOLD_PATTERN.sub(r"<strong>\1</strong>", text)
     text = ITALIC_PATTERN.sub(r"<em>\1</em>", text)
 
-    for index, code_html in enumerate(code_spans):
-        text = text.replace(span_placeholder(index), code_html)
-
-    return text
+    return unmask_placeholders(text, "SPAN", code_spans, span_token)

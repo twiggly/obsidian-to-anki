@@ -1,11 +1,10 @@
 import unittest
-from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
 from obsidian_to_anki.anki import sync
-from obsidian_to_anki.anki.tracking import SyncTracker
 from obsidian_to_anki.common import unexpected_error_message
 from obsidian_to_anki.gui import tasks
 from obsidian_to_anki.gui.tasks import (
@@ -31,6 +30,7 @@ from obsidian_to_anki.models import (
     NoteCard,
     ScanResult,
 )
+from tests.test_anki_tracking import SyncAnki
 
 
 def build_scan_result() -> ScanResult:
@@ -116,7 +116,12 @@ class GuiTaskTests(unittest.TestCase):
                         starter(root, *inputs, on_success, on_error)
                         runner.assert_not_called()
                         thread.return_value.start.assert_called_once_with()
-                        self.assertTrue(thread.call_args.kwargs["daemon"])
+                        protected = starter in (
+                            tasks.start_delivery,
+                            tasks.start_anki_note_type_install,
+                            tasks.start_anki_deck_settings_update,
+                        )
+                        self.assertEqual(thread.call_args.kwargs["daemon"], not protected)
                         thread.call_args.kwargs["target"]()
                         self.assertEqual(runner.call_args.args[:-2], inputs)
                         if outcome == "success":
@@ -164,8 +169,9 @@ class GuiTaskTests(unittest.TestCase):
         on_error.assert_called_once_with("connection", None)
 
     def test_unexpected_preflight_failure_preserves_preview(self) -> None:
+        self.enterContext(mock.patch.object(tasks, "perf_counter", side_effect=[10, 10.25]))
         options = ExportOptions(vault_path=Path("/tmp/vault"), sync_to_anki=True)
-        scan_result = build_scan_result()
+        scan_result = replace(build_scan_result(), duplicate_fronts={})
         on_success = mock.Mock()
         on_error = mock.Mock()
         run_preview_scan_callbacks(
@@ -176,7 +182,11 @@ class GuiTaskTests(unittest.TestCase):
             preflight_fn=mock.Mock(side_effect=RuntimeError("preflight")),
         )
         on_success.assert_called_once_with(
-            options, scan_result, None, unexpected_error_message("Anki preflight"), None
+            options,
+            replace(scan_result, preview_preflight_seconds=0.25),
+            None,
+            unexpected_error_message("Anki preflight"),
+            None,
         )
         on_error.assert_not_called()
 
@@ -207,22 +217,29 @@ class GuiTaskTests(unittest.TestCase):
                     sync_to_anki=sync_to_anki,
                 )
                 scan_result = build_scan_result()
+                source = options.vault_path / "Definition.md"
+                source.write_text("Body")
+                scan_result.cards[0] = replace(scan_result.cards[0], source_path=source)
                 notes = sync.build_anki_notes(options, scan_result.cards)
-                cached = (
-                    AnkiPreflightResult(
-                        AnkiPreflightSummary(1, 0, 0, "Default", "Basic"),
-                        tuple(notes),
-                        (True,),
-                    )
-                    if sync_to_anki
-                    else None
-                )
                 on_success = mock.Mock()
                 on_error = mock.Mock()
                 with (
-                    mock.patch.object(sync, "invoke_anki_connect", return_value=[123]) as invoke,
-                    mock.patch.object(sync, "track_sync", return_value=nullcontext(SyncTracker())),
+                    mock.patch.object(
+                        sync, "invoke_anki_connect", side_effect=SyncAnki()
+                    ) as invoke,
+                    mock.patch(
+                        "obsidian_to_anki.sync_record.DEFAULT_SYNC_RECORD_PATH",
+                        Path(temp_dir) / "sync.json",
+                    ),
                 ):
+                    cached = (
+                        sync.build_anki_preflight_result(
+                            replace(options, duplicate_handling="warn"), scan_result.cards
+                        )
+                        if sync_to_anki
+                        else None
+                    )
+                    invoke.reset_mock()
                     run_delivery_callbacks(
                         options,
                         scan_result,
@@ -244,9 +261,10 @@ class GuiTaskTests(unittest.TestCase):
                 )
                 if sync_to_anki:
                     self.assertEqual(result.sync_result.added_count, 1)
-                    invoke.assert_called_once_with(
-                        options.anki_connect_url, "addNotes", {"notes": notes}
-                    )
+                    actions = [call.args[1] for call in invoke.call_args_list]
+                    self.assertEqual(actions.count("addNotes"), 1)
+                    self.assertLess(actions.index("canAddNotes"), actions.index("addNotes"))
+                    invoke.assert_any_call(options.anki_connect_url, "addNotes", {"notes": notes})
                 else:
                     self.assertIsNone(result.sync_result)
                     invoke.assert_not_called()
@@ -402,6 +420,7 @@ class GuiTaskTests(unittest.TestCase):
         self.assertEqual(calls, [("error", "Deck settings failed", None)])
 
     def test_run_preview_scan_callbacks_routes_success(self) -> None:
+        self.enterContext(mock.patch.object(tasks, "perf_counter", side_effect=[10, 10.50]))
         options = ExportOptions(
             vault_path=Path("/tmp/vault"),
             output_path=Path("/tmp/out.tsv"),
@@ -409,7 +428,7 @@ class GuiTaskTests(unittest.TestCase):
             anki_deck="Lexicon",
             anki_note_type="Basic",
         )
-        expected_result = build_scan_result()
+        expected_result = replace(build_scan_result(), duplicate_fronts={})
         expected_preflight = AnkiPreflightSummary(
             new_count=1,
             update_count=0,
@@ -444,7 +463,15 @@ class GuiTaskTests(unittest.TestCase):
 
         self.assertEqual(
             calls,
-            [("success", options, expected_result, expected_preflight, expected_preflight_result)],
+            [
+                (
+                    "success",
+                    options,
+                    replace(expected_result, preview_preflight_seconds=0.50),
+                    expected_preflight,
+                    expected_preflight_result,
+                )
+            ],
         )
 
     def test_run_preview_scan_callbacks_preserves_preview_when_anki_preflight_fails(self) -> None:
@@ -453,7 +480,7 @@ class GuiTaskTests(unittest.TestCase):
             output_path=Path("/tmp/out.tsv"),
             sync_to_anki=True,
         )
-        expected_result = build_scan_result()
+        expected_result = replace(build_scan_result(), duplicate_fronts={})
         calls: list[tuple[str, object, object | None, object | None]] = []
 
         run_preview_scan_callbacks(
