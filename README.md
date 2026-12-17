@@ -514,6 +514,11 @@ directory outside the checkout. Installation may need network access. To
 choose a specific Python 3.15 or newer for a new environment, run
 `make setup PYTHON=/path/to/python3.15`.
 
+In a Git checkout, `make setup` also installs a pre-push hook for this clone.
+If you already have the development tools, run `make install-hooks` to install
+just the hook. The installer leaves existing custom hooks and `core.hooksPath`
+settings alone and reports any conflict.
+
 On macOS, iCloud Drive can mark files under `.venv` as hidden. Python then
 skips the editable install's `.pth` file, so the installed command can fail
 with `ModuleNotFoundError`. Setup keeps the libraries in `.venv/lib.nosync`
@@ -536,12 +541,19 @@ obsidian-to-anki --help
 
 ### Local checks
 
-Run the checks before submitting changes.
+Before Git sends changes, the hook tests a temporary copy of each distinct
+commit at the tip of a branch or tag being pushed. This includes pushes to
+`main` and feature branches. Uncommitted edits stay in your checkout. A failed
+check stops the whole push. Deleting a branch or tag alone skips the checks.
+
+To run the same checks on your working tree, use
 
 ```bash
-make check
-make smoke-install
+OBSIDIAN_TK_SMOKE=1 make check smoke-install
 ```
+
+The native Tk tests need a graphical desktop. They run alongside the ordinary
+tests in one pass. For a headless development run, use `make check`.
 
 `make smoke-install` builds a separate, non-editable installation in a temporary
 virtual environment. It runs the installed command's help and checks an export
@@ -582,11 +594,10 @@ instance. Superseded workflow runs are cancelled automatically.
 The separate **Native Tk tests** workflow runs `make test-native` on a macOS
 runner on Mondays at 04:23 UTC. You can also start it manually from Actions.
 
-The GitHub repository separately protects `main` by requiring
-`Checks (macOS, Python 3.15)` from GitHub Actions before merging, including for
-administrators. No approving reviewer is required. This is a repository setting,
-not something enabled by cloning the code. If the CI job is renamed, update the
-required check in the branch protection settings too.
+GitHub Actions reports results in the background. Pushes and merges to `main`
+can proceed while a macOS runner is queued. Branch protection still blocks
+force pushes and deletion of `main`. The local hook applies only in clones
+where it is installed. GitHub web merges and `git push --no-verify` bypass it.
 
 ## Branch and PR Workflow
 
@@ -615,9 +626,11 @@ What these do:
 - `make sync-main`: switch to `main` and fast-forward from `origin/main`
 - `make branch NAME=...`: create and switch to `codex/...`; refuses to run unless
   you are on `main`, so a new feature does not accidentally include another feature
-- `make pr`: run lint, formatting checks, and tests, then push the current branch
-  and create a draft PR targeting `main` with an automatic title and the shared
-  checklist, or show the existing open PR's link. Repeated runs preserve its title,
+- `make pr` uses the installed pre-push hook to check outgoing commits. If the
+  project hook is absent or differs from the checked-in version, the helper
+  runs `make check` before pushing. It pushes the current branch and creates
+  a draft PR targeting `main` with an automatic title and the shared
+  checklist, or shows the existing open PR's link. Repeated runs preserve its title,
   description, checklist, and draft/ready status. Only open PRs from the same
   repository and branch targeting `main` are reused. A clean working tree,
   including no untracked files, is required so the checked code matches the commit

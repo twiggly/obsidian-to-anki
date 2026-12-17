@@ -1,10 +1,11 @@
 PYTHON ?= $(if $(shell test -x .venv/bin/python && printf yes),.venv/bin/python,python3.15)
 
-.PHONY: help setup test test-native smoke-install lint format format-check check sync-main branch pr finish
+.PHONY: help setup install-hooks test test-native smoke-install lint format format-check check sync-main branch pr finish
 
 help:
 	@printf '%s\n' \
-		'make setup                Create or refresh the editable development environment' \
+		'make setup                Set up development tools and local push checks' \
+		'make install-hooks        Enable local push checks in this clone' \
 		'make test                 Run the test suite' \
 		'make test-native          Include native Tk tests (requires a desktop)' \
 		'make smoke-install        Test a fresh installation outside the checkout' \
@@ -20,24 +21,28 @@ help:
 
 setup:
 	"$(PYTHON)" -I scripts/setup_dev.py
+	@if [ -e .git ]; then "$(PYTHON)" -I scripts/pre_push.py --install; fi
+
+install-hooks:
+	"$(PYTHON)" -I scripts/pre_push.py --install
 
 test:
-	$(PYTHON) -m unittest discover -s tests -v
+	"$(PYTHON)" -m unittest discover -s tests -v
 
 test-native:
-	OBSIDIAN_TK_SMOKE=1 $(PYTHON) -m unittest discover -s tests -v
+	OBSIDIAN_TK_SMOKE=1 "$(PYTHON)" -m unittest discover -s tests -v
 
 smoke-install:
-	$(PYTHON) scripts/smoke_install.py
+	"$(PYTHON)" scripts/smoke_install.py
 
 lint:
-	$(PYTHON) -m ruff check .
+	"$(PYTHON)" -m ruff check .
 
 format:
-	$(PYTHON) -m ruff format .
+	"$(PYTHON)" -m ruff format .
 
 format-check:
-	$(PYTHON) -m ruff format --check .
+	"$(PYTHON)" -m ruff format --check .
 
 check: lint format-check test
 
@@ -80,7 +85,10 @@ pr:
 		printf '%s\n' 'PR checklist template is missing or unreadable: .github/pull_request_template.md'; \
 		exit 1; \
 	fi; \
-	$(MAKE) check || exit $$?; \
+	if [ ! -f scripts/pre_push.py ] || ! hook="$$(git rev-parse --git-path hooks/pre-push)" || \
+			[ ! -x "$$hook" ] || ! cmp -s scripts/pre_push.py "$$hook"; then \
+		$(MAKE) check || exit $$?; \
+	fi; \
 	pr_url="$$(gh pr list --head "$$branch" --base main --state open \
 		--json url,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .url')" || exit $$?; \
 	git push -u origin "$$branch" || exit $$?; \

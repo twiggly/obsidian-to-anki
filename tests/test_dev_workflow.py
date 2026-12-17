@@ -48,6 +48,7 @@ class DevelopmentWorkflowTests(unittest.TestCase):
             '  printf "%s\\n" "$TEST_BRANCH"\n'
             '  exit "${BRANCH_EXIT_STATUS:-0}"\n'
             "fi\n"
+            'if [ "$1" = rev-parse ]; then printf "%s\\n" .git/hooks/pre-push; fi\n'
             'if [ "$1" = status ]; then\n'
             '  printf "%s" "${TEST_STATUS:-}"\n'
             '  exit "${STATUS_EXIT_STATUS:-0}"\n'
@@ -168,6 +169,18 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.assertNotEqual(self.run_make("setup", FAIL_COMMAND=command).returncode, 0)
         self.assertEqual(self.commands(), [f"virtualenv {command}"])
 
+    def test_git_setup_and_standalone_install_enable_pre_push_checks(self) -> None:
+        (self.directory / ".git").mkdir()
+        self.add_virtualenv()
+        args = "-I scripts/pre_push.py --install"
+        self.assert_success(self.run_make("setup"))
+        self.assertEqual(
+            self.commands(), ["virtualenv -I scripts/setup_dev.py", f"virtualenv {args}"]
+        )
+        self.assert_success(self.run_make("install-hooks"))
+        self.assertEqual(self.commands(), [f"virtualenv {args}"])
+        self.assertNotEqual(self.run_make("setup", FAIL_COMMAND=args).returncode, 0)
+
     def test_check_falls_back_when_project_python_is_missing_or_not_executable(self) -> None:
         for state in ("missing", "not executable"):
             with self.subTest(state=state):
@@ -207,6 +220,21 @@ class DevelopmentWorkflowTests(unittest.TestCase):
                     self.add_virtualenv()
                 self.assert_success(self.run_make("pr"))
                 self.assertEqual(self.commands(), self.pr_commands(label))
+
+    def test_pr_leaves_checks_to_the_installed_hook_only_when_it_matches(self) -> None:
+        (self.bin_directory / "cmp").symlink_to(shutil.which("cmp"))
+        source = self.directory / "scripts/pre_push.py"
+        hook = self.directory / ".git/hooks/pre-push"
+        self.write_stub(source, "exit 0\n")
+        for matches in (True, False):
+            with self.subTest(matches=matches):
+                self.write_stub(hook, "exit 0\n" if matches else "exit 1\n")
+                self.assert_success(self.run_make("pr"))
+                expected = self.pr_commands("fallback")
+                if matches:
+                    expected = [line for line in expected if not line.startswith("fallback ")]
+                expected.insert(2, "git rev-parse --git-path hooks/pre-push")
+                self.assertEqual(self.commands(), expected)
 
     def test_each_failed_check_prevents_push_and_pr_creation(self) -> None:
         self.add_virtualenv()
